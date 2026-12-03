@@ -812,14 +812,17 @@ class TastyBroker(Broker):
         with self._quote_lock:
             return dict(self._quotes)
 
-    def preview_combo(self, legs, action, qty, limit, tif="DAY"):
+    def preview_combo(self, legs, action, qty, limit, tif="DAY", account=None):
+        """``account`` is the one ``place_combo`` will use. An order session with
+        two or more accounts has no default, so preview has to name the same one."""
         payload = build_vertical_order(legs, action, int(qty), float(limit), tif)
         self._assert_order_session(self.order_session)
         if self.transport is not None:
             result = self.transport.preview_order(self.order_session, payload)
             result.setdefault("order", payload)
             return result
-        response = self._call(self._transmit(payload, dry_run=True))
+        number = str(account) if account else None
+        response = self._call(self._transmit(payload, dry_run=True, account_number=number))
         errors = [str(item) for item in (getattr(response, "errors", None) or [])]
         warnings = [str(item) for item in (getattr(response, "warnings", None) or [])]
         return {"ok": not errors, "rejects": errors, "warnings": warnings, "order": payload}

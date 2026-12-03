@@ -15,7 +15,7 @@ from spx_noon.config import (
     resolve_broker,
 )
 from spx_noon.guard import GuardError
-from spx_noon.runner import _quote_stale
+from spx_noon.runner import _quote_stale, _tasty_account
 from spx_noon.strategy import OptQuote
 from spx_noon.tasty import (
     CERT_HOST,
@@ -377,6 +377,125 @@ def test_dry_and_modify_do_not_send(tmp_path):
     with pytest.raises(SafetyError, match="chase"):
         broker.modify_combo("1", 12.0)
     assert transport.placed == []
+
+
+SELECTED = "5WT90396"
+OTHER = "5WT11111"
+
+
+class _Answered:
+    """The order id ``place_combo`` reads off a placed order."""
+
+    def __init__(self, oid):
+        self.id = oid
+
+
+class _Reply:
+    """What ``Account.place_order`` hands back. Preview reads ``errors`` and
+    ``warnings``; place reads ``order.id``."""
+
+    def __init__(self, oid="2001"):
+        self.errors = []
+        self.warnings = []
+        self.order = _Answered(oid)
+
+
+class _Acct:
+    """Stand-in for ``tastytrade.account.Account``. Records each ``dry_run``."""
+
+    def __init__(self, number):
+        self.account_number = number
+        self.calls = []
+
+    async def place_order(self, session, order, dry_run=False):
+        self.calls.append(dry_run)
+        return _Reply()
+
+
+def _seeded(tmp_path, numbers, monkeypatch):
+    """Live broker on the hosted path: no transport, so preview and place both go
+    through ``_transmit`` / ``_account_for``. The account objects are seeded, so
+    ``_fetch_accounts`` never runs and the tastytrade SDK is never imported."""
+    monkeypatch.setattr("spx_noon.tasty._limit_order", lambda payload: ("limit", payload))
+    cfg = Config(broker="tasty", mode="live", base_dir=str(tmp_path), max_orders_per_min=10)
+    cfg.ensure_dirs()
+    data_s, order_s = _pair()
+    broker = TastyBroker(cfg, data_session=data_s, order_session=order_s, clock=Clock())
+    accounts = {number: _Acct(number) for number in numbers}
+    broker._account_objs = dict(accounts)
+    broker.approve_ticket("N120000", 12.10)
+    return broker, accounts
+
+
+def test_preview_uses_the_account_place_will_use_on_a_two_account_session(tmp_path, monkeypatch):
+    broker, accounts = _seeded(tmp_path, (SELECTED, OTHER), monkeypatch)
+    try:
+        # The hosted bug: two accounts and no account named has no default.
+        with pytest.raises(SafetyError, match="account None is not on the order session"):
+            broker.preview_combo(ROOT_LEGS, "BUY", 1, 12.10, tif="DAY")
+        preview = broker.preview_combo(ROOT_LEGS, "BUY", 1, 12.10, tif="DAY", account=SELECTED)
+        assert preview["ok"] is True and preview["rejects"] == []
+        assert broker.place_combo(ROOT_LEGS, "BUY", 1, 12.10, SELECTED, REF) == "2001"
+    finally:
+        broker.disconnect()
+    assert accounts[SELECTED].calls == [True, False]  # preview is a dry run, place is not
+    assert accounts[OTHER].calls == []
+
+
+def test_the_runner_names_the_account_at_preview_not_only_at_place(tmp_path):
+    """The hosted path: whatever the runner resolved has to reach preview too,
+    or a multi-account session skips the entry before place_combo is reached."""
+    from zoneinfo import ZoneInfo
+
+    from spx_noon.broker import SimBroker
+    from spx_noon.logbook import Outputs
+    from spx_noon.notify import Notifier
+    from spx_noon.runner import _State, _maybe_enter
+
+    class _Recorder(SimBroker):
+        """Base preview behavior, plus the account the runner asked it to preview."""
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.previewed = []
+
+        def preview_combo(self, legs, action, qty, limit, tif="DAY", account=None):
+            self.previewed.append(account)
+            return super().preview_combo(legs, action, qty, limit, tif, account)
+
+    et = ZoneInfo("America/New_York")
+    cfg = Config(broker="tasty", mode="live", base_dir=str(tmp_path),
+                 decision_grace_s=90, loop_interval_s=60)
+    cfg.ensure_dirs()
+    noon = datetime(2026, 10, 28, 12, 0, tzinfo=et)
+    broker = _Recorder(noon, levels()[0] + today_call_bars(), _quotes("target"), spot=7000)
+    _maybe_enter(
+        cfg, broker, Notifier(tmp_path / "logs"),
+        Outputs(cfg.state_dir), _State(), SELECTED, [noon],
+    )
+    buys = [order for order in broker.placed if order["action"] == "BUY"]
+    assert len(buys) == 1
+    assert broker.previewed == [SELECTED]
+    assert buys[0]["account"] == SELECTED
+
+
+def test_a_one_account_session_previews_with_the_account_omitted_or_blank(tmp_path, monkeypatch):
+    broker, accounts = _seeded(tmp_path, (SELECTED,), monkeypatch)
+    only = accounts[SELECTED]
+    try:
+        assert broker.preview_combo(ROOT_LEGS, "BUY", 1, 12.10, tif="DAY")["ok"] is True
+        # A blank broker_account resolves to the only account; preview uses that one.
+        resolved = _tasty_account("", [SELECTED])
+        assert resolved == SELECTED
+        assert broker.preview_combo(ROOT_LEGS, "BUY", 1, 12.10, tif="DAY",
+                                    account=resolved)["ok"] is True
+        assert broker.place_combo(ROOT_LEGS, "BUY", 1, 12.10, resolved, REF) == "2001"
+    finally:
+        broker.disconnect()
+    assert only.calls == [True, True, False]
+    # Blank plus two accounts still stops at the picker, before any order.
+    with pytest.raises(SafetyError, match="more than one account"):
+        _tasty_account("", [SELECTED, OTHER])
 
 
 def test_tasty_live_auto_approves_without_a_prompt(tmp_path):

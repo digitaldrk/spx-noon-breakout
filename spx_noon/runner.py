@@ -783,7 +783,8 @@ def _maybe_enter(cfg, broker, notifier, out, state: _State, account: str, closes
         if cfg.live:
             ticket = f"N{now:%H%M%S}"
             try:
-                preview = broker.preview_combo(plan.legs(), "BUY", 1, plan.limit, tif="DAY")
+                preview = broker.preview_combo(plan.legs(), "BUY", 1, plan.limit, tif="DAY",
+                                               account=account)
             except Exception as exc:  # noqa: BLE001
                 log.warning("preview failed: %s", exc)
                 preview = {"ok": False, "rejects": [str(exc)]}

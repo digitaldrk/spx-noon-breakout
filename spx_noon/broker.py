@@ -37,7 +37,10 @@ class Broker:
         every broker; ``IBBroker`` is what stores the pins.
         """
     def option_quotes(self) -> dict: ...
-    def preview_combo(self, legs, action, qty, limit, tif="DAY") -> dict:
+    def preview_combo(self, legs, action, qty, limit, tif="DAY", account=None) -> dict:
+        """``account`` is the account the runner resolved, the one ``place_combo``
+        will use. Ignored here; tastytrade needs it to pick the account on a
+        session that carries more than one."""
         return {"ok": True, "rejects": [], "warnings": []}
     def approve_ticket(self, ticket_id: str, cap: float): ...
     def finish_ticket(self): ...
