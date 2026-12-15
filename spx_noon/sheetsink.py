@@ -6,8 +6,12 @@ with one row for Boi ``High Noon``. Candle (``spx-breakout``) and Fly
 the ``(Date, Boi)`` upsert here are theirs, copied rather than imported: this
 repo does not depend on either of them.
 
-The row goes on the ``Derek Comp`` tab, on the Mac and on the Render Linux
-worker. There is no ``sheets_tab`` setting.
+The tab comes from the caller. :func:`machine_tab` is the local default,
+``Derek Comp``, with no operating-system switch in it;
+:func:`spx_noon.wrap_run.sheet_tab` is where ``SPX_BRK_SHEETS_TAB`` and the
+config's ``sheets_tab`` are read and where a hosted wrap with neither one set
+skips the sheet rather than writing ``Derek Comp``. A tab that is not on the
+spreadsheet yet is created by :func:`_ensure_tab`.
 
 Credentials, first match wins: ``SPX_SHEETS_CREDENTIALS_JSON`` (the whole
 service-account json, for a host with no disk to keep a key file on — it stays
@@ -59,10 +63,11 @@ FILL_COLS = ("fill_price", "exit_fill", "pnl")
 
 
 def machine_tab() -> str:
-    """The tab this bot writes: ``Derek Comp``.
+    """The tab a local wrap writes when nothing else picks one: ``Derek Comp``.
 
-    The Mac and the Render Linux worker share that tab. There is no setting
-    and no operating-system switch.
+    There is no operating-system switch here and never was. A hosted worker that
+    sets no tab does not reach this function at all: see
+    :func:`spx_noon.wrap_run.sheet_tab`.
     """
     return "Derek Comp"
 

@@ -57,3 +57,10 @@ services:
       # not updated and still exits 0.
       - key: SPX_SHEETS_CREDENTIALS_JSON
         sync: false
+      # The tab that row goes on. Not a secret and not one of the six worker
+      # settings: the wrap child reads it from the inherited environment, and it
+      # is never written into /data/config.json. A Tod worker sets
+      # SPX_BRK_SHEETS_TAB=Tod Comp. Unset or blank on a hosted worker skips the
+      # row — the wrap says so and still exits 0 — rather than writing Derek Comp.
+      - key: SPX_BRK_SHEETS_TAB
+        sync: false

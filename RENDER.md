@@ -33,10 +33,16 @@ production yourself.
    the chain, and greeks come from the production host and never fall back to
    sandbox data.
 
-   `SPX_SHEETS_CREDENTIALS_JSON` is **not** one of the six worker settings in
-   the next section. No code in `spx_noon/service.py` reads it: the supervisor
-   hands the wrap child its whole environment, so the value reaches the wrap
-   without ever being copied into `/data/config.json` or
+   Blueprint apply also asks for `SPX_BRK_SHEETS_TAB`, which is not a secret and
+   has no committed value: it is the sheet tab this worker's row goes on, and a
+   hosted worker that leaves it unset writes no row at all. Set it to the tab
+   this account belongs on — `Tod Comp` on a Tod worker, `Derek Comp` on
+   Derek's — and see [Which tab the row goes on](#which-tab-the-row-goes-on).
+
+   Neither `SPX_SHEETS_CREDENTIALS_JSON` nor `SPX_BRK_SHEETS_TAB` is one of the
+   six worker settings in the next section. No code in `spx_noon/service.py`
+   reads either one: the supervisor hands the wrap child its whole environment,
+   so both reach the wrap without ever being copied into `/data/config.json` or
    `/data/state/service-config.json`. Do not put the json in either file.
 4. Deploy. On the first boot the worker copies `config.render.example.json` to
    `/data/config.json` and prints one `boot` line. It never overwrites that file
@@ -132,8 +138,37 @@ not changed here: `Date`, `Boi`, `Traded`, `P&L after fees`, `Worst`,
 is `(Date, Boi)`, so a second wrap on the same date replaces that row instead of
 adding one, and Candle's and Fly's rows are never read back or rewritten.
 
-The row goes on the `Derek Comp` tab, the same one the Mac writes. There is no
-tab setting.
+### Which tab the row goes on
+
+`SPX_BRK_SHEETS_TAB`, the same variable name Candle uses. `render.yaml` declares
+it with `sync: false` and no committed value, so every worker sets its own in the
+dashboard:
+
+| `SPX_BRK_SHEETS_TAB` | `sheets_tab` in `/data/config.json` | What the wrap does |
+| --- | --- | --- |
+| `Tod Comp` | anything | writes the `Tod Comp` tab. The variable wins over the file, and only the ends are stripped — case and inner spaces are kept |
+| unset | `Tod Comp` | writes the `Tod Comp` tab |
+| unset, blank, or whitespace | blank or missing | **writes no row.** The markdown report is still written, the log and the report get `sheet row skipped: SPX_BRK_SHEETS_TAB is unset`, and the wrap exits 0 |
+
+A present but blank variable counts as unset and does **not** fall back to
+`sheets_tab` in the file: a variable that is there at all is the dashboard's
+answer.
+
+So a Tod worker sets `SPX_BRK_SHEETS_TAB=Tod Comp` and nothing else changes, and
+a hosted worker whose variable was never pasted skips the row instead of landing
+on Derek's tab. There is no committed default here, and no operating-system
+switch: a local wrap (`./run_wrap.sh`, or `python -m spx_noon wrap` on a Mac,
+where `DATA` is not set) with the variable unset still writes `Derek Comp`, as it
+always has. The hosted skip is keyed on `DATA` being in the wrap's environment,
+which is exactly the supervisor path — `render.yaml` sets `DATA` and the
+supervisor hands the child its whole environment.
+
+A tab that is not on the spreadsheet yet is created on the first write. A write
+that lands names its tab: `added to the Tod Comp tab (added today's rows).`
+
+Like the credential, this variable is **not** one of the six worker settings
+above. The wrap child reads it out of the inherited environment, so it is never
+copied into `/data/config.json` or `/data/state/service-config.json`.
 
 A sheet problem is **quiet**: a missing key, a blob that is not service-account
 json, the Google packages missing, or an API error each leave the markdown report
@@ -207,8 +242,11 @@ every worker.
 3. Its own secrets: that account's `BROKER_ACCOUNT`, its own credential
    pairs, and `SPX_SHEETS_CREDENTIALS_JSON` only if it should write the sheet.
    A worker only ever trades the account its own `BROKER_ACCOUNT` names.
-   Two workers writing the same `(Date, High Noon)` row would overwrite each
-   other, because the sheet has one row per bot per day and no account column.
+   Give it its own tab too: `SPX_BRK_SHEETS_TAB=Tod Comp` on a Tod worker. The
+   sheet has one row per bot per day and no account column, so two workers on the
+   same tab would overwrite each other's `(Date, High Noon)` row. A worker that
+   leaves the variable unset writes no row rather than landing on another
+   operator's tab.
 4. The same non-secret variables, same values: `DATA=/data`,
    `PYTHONUNBUFFERED=1`, `BROKER=tasty`, `MODE=live`, `TASTY_DATA=production`,
    `TASTY_ORDERS=sandbox` until you switch that one worker to real money.

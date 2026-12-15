@@ -39,6 +39,7 @@ The delta, the width, the $0.20 skip, the 8 points, the two-hour flat, and the 3
 | `tasty_orders` | `sandbox` | Order host. `production` is real money and requires `tasty_data=production`. Startup prints `DATA=<host> ORDERS=<host> REAL MONEY=YES/NO`. |
 | `ibkr_host`, `ibkr_port`, `ibkr_client_id` | `127.0.0.1`, `7497`, `41` | Mac TWS. Host must be localhost. Port must be 7497 for `dry`, `alerts`, and `paper`, or 7496/4001 for `live`. Client 41 leaves Candle (77) and Fly (31) alone. |
 | `broker_account` | `""` | Mac paper: paper account id (starts with `D`); blank uses the first account TWS shows, which must also start with `D`. Mac live: the live account id, required, must not start with `D`, and TWS must report it. Tastytrade: blank uses the only order-session account. |
+| `sheets_tab` | left out of all three examples (so `Derek Comp`) | The tab the 16:20 wrap's row goes on. Blank or missing means unset, which is `Derek Comp` on a local wrap. `SPX_BRK_SHEETS_TAB` overrides it; see [The 16:20 sheet row](#the-1620-sheet-row). |
 | `base_dir` | `~/Documents/spx-noon-breakout`; left out of the tasty and Render examples | State, logs, and reports. Left out, `SPX_NOON_HOME` fills it, then the code default (`~/Documents/spx-noon-breakout` for `ibkr`, `~/spx-noon-breakout` for `tasty`); the hosted worker uses `DATA`. Tastytrade order ids go in `state/tt_orders-<date>.json`. |
 
 ## IBKR live mode (real money)
@@ -59,8 +60,8 @@ refuses to start. No environment variable takes part in this gate: `mode`, `ibkr
 The variables the code does read, none of them part of it, are `SPX_NOON_CONFIG` (which config
 file to load) and `SPX_NOON_HOME` (`base_dir` when the file has none) for the Mac launchers, the
 hosted worker's six — `DATA`, `BROKER`, `MODE`, `TASTY_DATA`, `TASTY_ORDERS`, `BROKER_ACCOUNT`
-([RENDER.md](RENDER.md)) — and `SPX_SHEETS_CREDENTIALS_JSON` for the 16:20 wrap's sheet row
-(see [The 16:20 sheet row](#the-1620-sheet-row)). Tastytrade is unchanged.
+([RENDER.md](RENDER.md)) — and `SPX_SHEETS_CREDENTIALS_JSON` and `SPX_BRK_SHEETS_TAB` for the
+16:20 wrap's sheet row (see [The 16:20 sheet row](#the-1620-sheet-row)). Tastytrade is unchanged.
 
 After every connect and every reconnect the bot checks the accounts TWS reports: the configured
 account must be there, must not start with `D`, and **no** reported account may start with `D`.
@@ -133,9 +134,27 @@ theirs and are not extended here:
 | `What happened` | direction, both strikes, entry fill, exit fill, fees, and exit reason. A `skip_no_fill` or `skip_morning` day says so; a day with no rows says `No rows for today.` |
 
 The key is `(Date, Boi)`, so a second wrap on the same date replaces that row and never
-duplicates it, and Candle's and Fly's rows on the tab are left exactly as they are. The
-row goes on the `Derek Comp` tab, on this Mac and on the Render worker. There is no tab
-setting.
+duplicates it, and Candle's and Fly's rows on the tab are left exactly as they are.
+
+Which tab it goes on, in this order:
+
+| Where | What happens |
+| --- | --- |
+| `SPX_BRK_SHEETS_TAB` in the wrap's environment | that tab, with only the ends stripped — case and inner spaces are kept. It wins over the config, and a present but blank value counts as unset and does **not** fall back to the config |
+| `sheets_tab` in `config.json` | that tab, when it is not blank. Blank and whitespace-only mean unset |
+| neither, on this Mac | `Derek Comp`, as it always was. `./run_wrap.sh` and `python -m spx_noon wrap` take this path |
+| neither, on a hosted worker (`DATA` is in the environment, which is how the Render supervisor runs the wrap) | **no row at all.** The markdown report is still written, the wrap prints and appends `sheet row skipped: SPX_BRK_SHEETS_TAB is unset`, and exits 0 |
+
+A second operator's worker is that last rule's reason: a Tod worker sets
+`SPX_BRK_SHEETS_TAB=Tod Comp` in the Render dashboard ([RENDER.md](RENDER.md)) and writes
+the `Tod Comp` tab, and a hosted worker whose variable was never pasted writes nothing
+rather than landing on Derek's tab. A tab that is not on the spreadsheet yet is created on
+the first write. A successful write's status line names the tab it wrote, for example
+`added to the Tod Comp tab (added today's rows).`
+
+The variable is read by the wrap process itself. It is not one of the worker's six settings
+([RENDER.md](RENDER.md)), and nothing copies it into `config.json` or
+`state/service-config.json`.
 
 The key is a Google service-account json. The first of these that is set wins:
 
