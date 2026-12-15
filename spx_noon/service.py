@@ -334,8 +334,10 @@ class Supervisor:
             # The resolved config, which the child already honors this variable for.
             # It is how the six worker variables reach the process that trades: the
             # session child reads no environment field of its own, and the wrap
-            # child reads only the sheets credential variables, which it gets from
-            # the inherited os.environ above and never from a config field.
+            # child reads only the sheets credential variables and the sheet tab
+            # (SPX_BRK_SHEETS_TAB), which it gets from the inherited os.environ
+            # above and never from a config field. Neither is one of the six and
+            # neither is published: env_overrides does not look at them.
             env["SPX_NOON_CONFIG"] = str(self.config_file)
         # The child inherits the lock descriptor: if this supervisor is killed
         # while the session is still trading, the lock stays held and a

@@ -36,6 +36,11 @@ SECRET_NAMES = (
     "SPX_SHEETS_CREDENTIALS_JSON",
 )
 PLAIN_NAMES = ("DATA", "PYTHONUNBUFFERED", "BROKER", "MODE", "TASTY_DATA", "TASTY_ORDERS")
+#: Declared with no committed value and no value in the repo, like the secrets,
+#: but not a secret and not one of the six worker settings: the Google Sheet tab
+#: the 16:20 wrap's row goes on. Each worker names its own in the dashboard, and
+#: a hosted worker that names none writes no row (``spx_noon.wrap_run``).
+UNSET_NAMES = ("SPX_BRK_SHEETS_TAB",)
 
 MONDAY = date(2026, 11, 16)
 
@@ -221,6 +226,34 @@ def test_real_money_needs_production_data_production_orders_and_live_mode(tmp_pa
     with pytest.raises(SafetyError, match="tasty_orders=production"):
         cfg(TASTY_DATA="sandbox", TASTY_ORDERS="production")
     assert service.real_money(cfg(TASTY_DATA="sandbox")) is False
+
+
+def test_the_sheet_tab_variable_is_not_a_worker_setting_and_is_not_published(tmp_path):
+    """Acceptance 6: ``SPX_BRK_SHEETS_TAB`` rides the environment, not the files.
+
+    ``env_overrides`` does not look at it, so the published file keeps whatever
+    ``sheets_tab`` the operator's own config has — ``""`` when it has none — and
+    the dashboard's tab never reaches ``/data/config.json`` either. The wrap child
+    still sees it, because ``_spawn`` copies ``os.environ``.
+    """
+    base = _disk(tmp_path, broker="tasty", mode="dry")
+    env = _env(base, SPX_BRK_SHEETS_TAB="Tod Comp")
+    assert sorted(service.env_overrides(env)) == ["base_dir", "broker", "mode"]
+    cfg = service.build_config(base / "config.json", env)
+    assert cfg.sheets_tab == ""                      # the variable is not a config field
+    published = service.publish_config(cfg, cfg.state_dir / service.SERVICE_CONFIG)
+    text = published.read_text()
+    assert json.loads(text)["sheets_tab"] == ""
+    assert "Tod Comp" not in text and "SPX_BRK_SHEETS_TAB" not in text
+    assert "Tod Comp" not in (base / "config.json").read_text()
+    # a file that does name a tab is published as written, and still not from the
+    # variable: the wrap resolves the variable itself, after load_config
+    named = _disk(tmp_path / "named", broker="tasty", mode="dry", sheets_tab="Second Account comp")
+    theirs = service.build_config(named / "config.json", _env(named, SPX_BRK_SHEETS_TAB="Tod Comp"))
+    assert theirs.sheets_tab == "Second Account comp"
+    assert json.loads(service.publish_config(
+        theirs, theirs.state_dir / service.SERVICE_CONFIG).read_text())[
+            "sheets_tab"] == "Second Account comp"
 
 
 def test_the_launcher_names_are_not_worker_settings(tmp_path):
@@ -1046,7 +1079,13 @@ def test_a_child_that_finishes_before_its_deadline_is_left_alone(tmp_path, monke
 
 
 def test_the_child_inherits_the_config_path_and_the_lock(tmp_path, monkeypatch):
-    """The disk config, not the one that happens to sit next to the package."""
+    """The disk config, not the one that happens to sit next to the package.
+
+    The wrap child's two sheet settings ride the same spawn: the credential blob
+    and ``SPX_BRK_SHEETS_TAB`` are in the copied environment, not in the config
+    file the child is pointed at.
+    """
+    monkeypatch.setenv("SPX_BRK_SHEETS_TAB", "Tod Comp")
     cfg = _cfg(tmp_path)
     marker = tmp_path / "config.json"
     supervisor = service.Supervisor(cfg, clock=FakeClock(_at(MONDAY, 12)),
@@ -1070,6 +1109,9 @@ def test_the_child_inherits_the_config_path_and_the_lock(tmp_path, monkeypatch):
     assert seen["argv"] == [sys.executable, "-m", "spx_noon"]
     assert seen["env"]["SPX_NOON_CONFIG"] == str(marker)   # the resolved, published config
     assert seen["pass_fds"] == (7,)          # the lock descriptor goes with it
+    # the tab reaches the wrap child the way the credential does: inherited
+    assert seen["env"]["SPX_BRK_SHEETS_TAB"] == "Tod Comp"
+    assert "SPX_BRK_SHEETS_TAB" not in json.dumps(cfg.to_dict())
 
 
 # --------------------------------------------------------------------------
@@ -1152,20 +1194,22 @@ def test_the_blueprint_is_one_starter_worker_with_a_disk_and_no_port():
         assert forbidden not in text
 
 
-def test_the_blueprint_sets_the_plain_env_and_leaves_the_six_secrets_blank():
+def test_the_blueprint_sets_the_plain_env_and_leaves_the_six_secrets_and_the_tab_blank():
     worker = _worker()
     env = {item["key"]: item for item in worker["envVars"]}
-    assert set(env) == set(PLAIN_NAMES) | set(SECRET_NAMES)
+    assert set(env) == set(PLAIN_NAMES) | set(SECRET_NAMES) | set(UNSET_NAMES)
     assert env["DATA"]["value"] == "/data"
     assert env["PYTHONUNBUFFERED"]["value"] == "1"
     assert env["BROKER"]["value"] == "tasty"
     assert env["MODE"]["value"] == "live"
     assert env["TASTY_DATA"]["value"] == "production"
     assert env["TASTY_ORDERS"]["value"] == "sandbox"
-    for name in SECRET_NAMES:
+    for name in (*SECRET_NAMES, *UNSET_NAMES):
         assert env[name] == {"key": name, "sync": False}
     for name in PLAIN_NAMES:
         assert "sync" not in env[name]
+    # the tab is declared, with no value of its own: a dashboard names the tab
+    assert "value" not in env["SPX_BRK_SHEETS_TAB"]
     text = (ROOT / "render.yaml").read_text()
     assert "key: SPX_NOON_" not in text
     for leak in ("secret:", "token:", "password"):

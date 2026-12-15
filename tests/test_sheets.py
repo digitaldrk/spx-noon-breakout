@@ -12,6 +12,7 @@ No credential value is printed either: the tests plant an obvious fake
 captured output.
 """
 import json
+import os
 import re
 import sys
 from datetime import date, datetime
@@ -36,11 +37,14 @@ from spx_noon.sheetsink import (
     push_sheet,
     sheet_row,
 )
+from spx_noon.wrap_run import SKIP_STATUS, TAB_ENV, sheet_tab
 from spx_noon.wrap_run import main as wrap_main
 
 ET = ZoneInfo("America/New_York")
 DAY = date(2026, 11, 20)
 TAB = "Derek Comp"
+#: The tab a Tod worker's dashboard names. It is in no committed file.
+TOD = "Tod Comp"
 
 #: An obvious fake, planted where a real key would be. No test may echo it.
 PLANTED_KEY = "-----BEGIN PRIVATE KEY-----AAAAFAKEKEYBBBB-----END PRIVATE KEY-----"
@@ -71,6 +75,13 @@ def _cfg(tmp_path, **extra):
     cfg = Config(**data)
     cfg.validate()
     cfg.ensure_dirs()
+    return cfg
+
+
+def _unsaved(**extra):
+    """A loaded config, with no directories made: the tab rule touches no disk."""
+    cfg = Config(broker="ibkr", mode="dry", **extra)
+    cfg.validate()
     return cfg
 
 
@@ -170,13 +181,67 @@ def test_a_sum_of_two_rows_rounds_half_a_cent_away_from_zero(tmp_path):
     assert sheet_row(DAY, rows)[3] == "2.68"
 
 
-def test_the_tab_is_derek_comp_and_nothing_else(monkeypatch):
-    """No ``sheets_tab`` field, no tab variable, and no operating-system switch."""
-    assert not hasattr(Config(broker="ibkr", mode="dry"), "sheets_tab")
+def test_the_local_default_is_derek_comp_on_every_platform(monkeypatch):
+    """``machine_tab`` is the local default and takes no operating-system decision."""
     assert machine_tab() == TAB
     for platform in ("darwin", "linux"):
         monkeypatch.setattr(sys, "platform", platform)
         assert machine_tab() == TAB
+    assert Config(broker="ibkr", mode="dry").sheets_tab == ""       # the field, unset
+
+
+# --------------------------------------------------------------------------
+# Which tab the row goes on
+# --------------------------------------------------------------------------
+
+def test_the_variable_wins_then_the_file_then_derek_comp_on_a_local_wrap():
+    """Acceptance 4, as a unit: the order, the strip, and the blank rule."""
+    plain = _unsaved()
+    named = _unsaved(sheets_tab="Second Account comp")
+    # the variable, exactly as written once the ends are stripped
+    for raw, want in ((" Tod Comp ", "Tod Comp"), ("Tod Comp", "Tod Comp"),
+                      ("  Second Account comp  ", "Second Account comp"),
+                      ("Tod's Comp", "Tod's Comp")):
+        assert sheet_tab(plain, {TAB_ENV: raw}) == want
+        assert sheet_tab(named, {TAB_ENV: raw}) == want     # it beats the file
+    # the file, when the variable is absent, hosted or not
+    assert sheet_tab(named, {}) == "Second Account comp"
+    assert sheet_tab(named, {"DATA": "/data"}) == "Second Account comp"
+    assert sheet_tab(_unsaved(sheets_tab="  Tod Comp  "), {}) == "Tod Comp"
+    # present and blank is unset, and does not fall back to the file
+    for blank in ("", "   ", "\n", "\t"):
+        assert sheet_tab(plain, {TAB_ENV: blank}) == TAB
+        assert sheet_tab(named, {TAB_ENV: blank}) == TAB            # not the file's tab
+        assert sheet_tab(named, {TAB_ENV: blank, "DATA": "/data"}) is None
+    # a blank file value is unset too
+    for blank in ("", "   "):
+        assert sheet_tab(_unsaved(sheets_tab=blank), {}) == TAB
+
+
+def test_an_unset_tab_is_derek_comp_locally_and_no_row_at_all_when_hosted(monkeypatch):
+    """Acceptance 2 and 3, as a unit. ``DATA`` is the whole host test.
+
+    Both operating systems take the same branch on the same environment: the key
+    being there is what the supervisor path gives a child, and ``run_wrap.sh``
+    never sets it.
+    """
+    cfg = _unsaved()
+    for platform in ("darwin", "linux"):
+        monkeypatch.setattr(sys, "platform", platform)
+        assert sheet_tab(cfg, {}) == TAB
+        assert sheet_tab(cfg, {"SPX_NOON_HOME": "/somewhere"}) == TAB
+        assert sheet_tab(cfg, {"DATA": "/data"}) is None
+        assert sheet_tab(cfg, {"DATA": ""}) is None          # blank DATA is still hosted
+        assert sheet_tab(cfg, {"DATA": "   "}) is None
+        assert sheet_tab(cfg, {"DATA": "/data", TAB_ENV: "Tod Comp"}) == "Tod Comp"
+    # the default environment is os.environ, which conftest has cleared of both
+    assert "DATA" not in os.environ and TAB_ENV not in os.environ
+    assert sheet_tab(cfg) == TAB
+    monkeypatch.setenv(TAB_ENV, "Tod Comp")
+    assert sheet_tab(cfg) == "Tod Comp"
+    monkeypatch.setenv("DATA", "/data")
+    monkeypatch.setenv(TAB_ENV, "  ")
+    assert sheet_tab(cfg) is None
 
 
 # --------------------------------------------------------------------------
@@ -551,6 +616,128 @@ def test_the_wrap_upserts_one_high_noon_row_for_the_book_it_chose(monkeypatch, t
     assert client.grid[3][1] == BOI
 
 
+def _through(monkeypatch, client):
+    """Run the real ``push_sheet`` against ``client`` and record the tab it got."""
+    asked = []
+
+    def push(cfg, tab, incoming):
+        asked.append(tab)
+        return sheetsink.push_sheet(cfg, tab, incoming, client=client)
+
+    monkeypatch.setattr("spx_noon.wrap_run.push_sheet", push)
+    return asked
+
+
+def test_the_tab_variable_sends_the_row_to_that_tab_and_not_to_derek_comp(
+        monkeypatch, tmp_path, capsys):
+    """Acceptance 1 and 4: ``SPX_BRK_SHEETS_TAB`` picks the tab, stripped and no more.
+
+    ``machine_tab`` is left alone here — a fall-through to ``Derek Comp`` has to
+    be visible — and the in-memory client is the only Google there is.
+    """
+    today = datetime.now(ET).date()
+    for case, (raw, want) in enumerate(((TOD, TOD), (f"  {TOD}  ", TOD),
+                                        ("  Second Account comp  ", "Second Account comp"))):
+        base = tmp_path / f"{case}-{want.replace(' ', '-')}"
+        monkeypatch.setenv(TAB_ENV, raw)
+        client = FakeSheets(grid=[list(HEADER), CANDLE], titles=[TAB, "Candle"])
+        asked = _through(monkeypatch, client)
+        path = _wrap_config(base)
+        Outputs(base / "state", book="paper").append_trade({**CLOSED, "date": today})
+        assert wrap_main(["--config", str(path), "--now"]) == 0, raw
+
+        assert asked == [want]
+        assert client.titles == [TAB, "Candle", want]      # _ensure_tab made it
+        assert len(client.grid) == 3 and client.grid[:2] == [HEADER, CANDLE]
+        row = client.grid[2]
+        assert row[:3] == [today.isoformat(), BOI, "yes"] and row[3] == "378.7"
+        assert all(a1.startswith(f"'{want}'!") for a1 in client.ranges), client.ranges
+        assert not any(a1.startswith(f"'{TAB}'!") for a1 in client.ranges), client.ranges
+        out = capsys.readouterr().out
+        assert f"added to the {want} tab" in out              # the status names the tab
+        report = (base / "reports" / f"wrap-{today.isoformat()}.md").read_text()
+        assert f"Sheet: added to the {want} tab" in report
+        assert TAB not in report and TAB not in out
+
+
+def test_a_local_wrap_with_no_tab_anywhere_still_writes_derek_comp(monkeypatch, tmp_path):
+    """Acceptance 2: no ``DATA`` key, no variable, no ``sheets_tab``, either platform."""
+    today = datetime.now(ET).date()
+    for platform in ("darwin", "linux"):
+        base = tmp_path / platform
+        monkeypatch.setattr(sys, "platform", platform)
+        assert TAB_ENV not in os.environ and "DATA" not in os.environ
+        client = FakeSheets(grid=[list(HEADER), CANDLE])
+        asked = _through(monkeypatch, client)
+        path = _wrap_config(base)
+        Outputs(base / "state", book="paper").append_trade({**CLOSED, "date": today})
+        assert wrap_main(["--config", str(path), "--now"]) == 0, platform
+        assert asked == [TAB], platform
+        assert client.titles == [TAB]                      # nothing new was created
+        assert client.grid[2][1] == BOI
+        assert Config(broker="ibkr", mode="dry", base_dir=str(base)).sheets_tab == ""
+
+
+def test_a_hosted_wrap_with_no_tab_writes_the_report_and_skips_the_sheet(
+        monkeypatch, tmp_path, capsys):
+    """Acceptance 3: ``DATA`` is set and no tab is named, so no row is written.
+
+    Unset, blank, and whitespace are the same thing here, and none of them falls
+    through to ``Derek Comp``. The report is on disk first either way, the status
+    sentence is printed and appended like every other sheet line, and the exit is 0.
+    """
+    today = datetime.now(ET).date()
+    monkeypatch.setenv("DATA", str(tmp_path / "data"))
+    _no_google(monkeypatch)
+    monkeypatch.setattr("spx_noon.wrap_run.push_sheet",
+                        lambda *args, **kwargs: pytest.fail("a hosted wrap with no tab "
+                                                            "still called push_sheet"))
+    # the last case is the one that must not fall back: a file that does name a
+    # tab, and a variable that is there and blank
+    cases = {"unset": (None, {}), "blank": ("", {}), "spaces": ("   ", {}),
+             "tab-char": ("\t", {}),
+             "blank-over-a-file-tab": ("   ", {"sheets_tab": "Second Account comp"})}
+    for name, (value, keys) in cases.items():
+        base = tmp_path / name
+        if value is None:
+            monkeypatch.delenv(TAB_ENV, raising=False)
+        else:
+            monkeypatch.setenv(TAB_ENV, value)
+        path = _wrap_config(base, **keys)
+        Outputs(base / "state", book="paper").append_trade({**CLOSED, "date": today})
+        assert wrap_main(["--config", str(path), "--now"]) == 0, name
+
+        report = base / "reports" / f"wrap-{today.isoformat()}.md"
+        text = report.read_text()
+        out = capsys.readouterr().out
+        assert text.endswith(f"Sheet: {SKIP_STATUS}\n"), name
+        assert SKIP_STATUS == f"sheet row skipped: {TAB_ENV} is unset"
+        assert SKIP_STATUS in out and f"wrote {report}" in out, name
+        assert "CALL 6950/6980" in text and "pnl 378.7" in text      # the body is unchanged
+        assert TAB not in text and TAB not in out, name
+        # nor the file's own tab, in the case that has one: a present blank
+        # variable is unset and does not fall back to sheets_tab
+        assert "Second Account comp" not in text and "Second Account comp" not in out, name
+        assert "added to the" not in text and "not added to the" not in text, name
+
+
+def test_a_hosted_wrap_still_uses_a_tab_the_config_file_names(monkeypatch, tmp_path):
+    """Acceptance 4: an absent variable does use a non-blank file tab, hosted too."""
+    today = datetime.now(ET).date()
+    monkeypatch.setenv("DATA", str(tmp_path / "data"))
+    monkeypatch.delenv(TAB_ENV, raising=False)
+    client = FakeSheets(titles=["Candle"])
+    asked = _through(monkeypatch, client)
+    path = _wrap_config(tmp_path, sheets_tab="  Second Account comp  ")
+    Outputs(tmp_path / "state", book="paper").append_trade({**CLOSED, "date": today})
+    assert wrap_main(["--config", str(path), "--now"]) == 0
+    assert asked == ["Second Account comp"]
+    assert client.titles == ["Candle", "Second Account comp"]
+    assert len(client.grid) == 2 and client.grid[0] == HEADER and client.grid[1][1] == BOI
+    # the same file tab with the variable present and blank is the skip instead;
+    # that pairing runs through the wrap in the hosted-skip test above
+
+
 def test_an_unfilled_day_and_an_empty_day_both_get_a_row(monkeypatch, tmp_path):
     """Acceptance 2: the wrap does not skip the row when there was no trade."""
     for name, rows in (("empty", ()), ("skip", (SKIPPED,))):
@@ -688,8 +875,11 @@ def test_the_default_spreadsheet_id_is_the_shared_one_and_the_key_is_not_a_confi
     cfg = Config(broker="ibkr", mode="dry")
     assert cfg.sheets_spreadsheet_id == "1tnMlDTidwCYG3_H2Z-lBcIUG5KOX4tgbe8AiRopATsU"
     assert cfg.sheets_credentials == ""
+    assert cfg.sheets_tab == ""                           # the tab is a field; the key is not
+    assert "sheets_tab" in cfg.to_dict() and cfg.to_dict()["sheets_tab"] == ""
     assert JSON_ENV not in json.dumps(cfg.to_dict())      # publish_config cannot carry it
-    for name in ("sheets_credentials_json", "sheets_tab", "sheets_key"):
+    assert TAB_ENV not in json.dumps(cfg.to_dict())       # nor the dashboard's tab
+    for name in ("sheets_credentials_json", "sheets_key"):
         assert name not in cfg.to_dict()
 
 
@@ -699,8 +889,9 @@ def test_the_docs_and_the_examples_carry_the_path_the_variables_and_the_tab_rule
     for name in ("README.md", "RENDER.md", "config.example.json",
                  "config.tasty.example.json", "config.render.example.json"):
         text = (root / name).read_text()
-        assert "Derek Comp" in text, name
-        for gone in ("Tod Comp", "Windows", "win32"):
+        assert "Derek Comp" in text, name          # still the unset local default
+        assert TAB_ENV in text, name
+        for gone in ("Windows", "win32"):
             assert gone not in text, (name, gone)
     for name in ("README.md", "RENDER.md"):
         text = (root / name).read_text()
@@ -710,12 +901,19 @@ def test_the_docs_and_the_examples_carry_the_path_the_variables_and_the_tab_rule
         assert JSON_ENV in text, name
         for variable in ("SPX_SHEETS_CREDENTIALS", "GOOGLE_APPLICATION_CREDENTIALS"):
             assert variable in text, (name, variable)
+        # the Tod worker's instruction, the hosted skip, and the local default
+        assert f"{TAB_ENV}=Tod Comp" in text, name
+        assert SKIP_STATUS in text, name
     for name in ("config.example.json", "config.tasty.example.json",
                  "config.render.example.json"):
         data = json.loads((root / name).read_text())
         assert data["sheets_spreadsheet_id"] == default_id, name
         assert data["sheets_credentials"] == "", name
         assert "High Noon" in data["_sheets"], name
+        assert TAB_ENV in data["_sheets"], name
+        # no example ships a tab: a copied one still means Derek Comp on a Mac
+        assert data.get("sheets_tab", "") == "", name
+        assert "Tod Comp" not in (root / name).read_text(), name
     # the Render seed names no secret of its own, this one included
     seed = (root / "config.render.example.json").read_text()
     assert JSON_ENV not in seed and "six secrets" in seed

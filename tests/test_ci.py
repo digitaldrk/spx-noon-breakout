@@ -12,7 +12,7 @@ Nothing here talks to GitHub or Render. It reads the file, the same way
 """
 from pathlib import Path
 
-from test_render import PLAIN_NAMES, SECRET_NAMES, _yaml
+from test_render import PLAIN_NAMES, SECRET_NAMES, UNSET_NAMES, _yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS = ROOT / ".github" / "workflows"
@@ -32,10 +32,12 @@ PYTHON = "3.11"
 EXTRA = "'.[tasty,test]'"
 
 #: Names no Actions runner may be handed: the launchers' and the worker's own
-#: variables, the dashboard secrets (the sheets credential blob included), and
-#: the two file-path variables :mod:`spx_noon.sheetsink` also reads.
-FORBIDDEN_NAMES = (*SECRET_NAMES, *PLAIN_NAMES, "TASTYTRADE_", "SPX_NOON_", "TASTY_",
-                   "SPX_SHEETS_CREDENTIALS", "GOOGLE_APPLICATION_CREDENTIALS")
+#: variables, the dashboard secrets (the sheets credential blob included), the
+#: two file-path variables :mod:`spx_noon.sheetsink` also reads, and the sheet
+#: tab — a workflow that set one would make the suite's wrap tests write a tab
+#: nobody asked for.
+FORBIDDEN_NAMES = (*SECRET_NAMES, *PLAIN_NAMES, *UNSET_NAMES, "TASTYTRADE_", "SPX_NOON_",
+                   "TASTY_", "SPX_SHEETS_CREDENTIALS", "GOOGLE_APPLICATION_CREDENTIALS")
 
 
 def _workflow():

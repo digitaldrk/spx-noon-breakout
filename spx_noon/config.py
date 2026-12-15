@@ -29,12 +29,14 @@ two hours after the entry bar's close, the 3:50 PM ET hard flat, one spread)
 live in strategy.py and pricing.py and are not config keys. A ``plan`` key left
 in an old file is ignored.
 
-``sheets_spreadsheet_id`` and ``sheets_credentials`` belong to the 16:20 wrap's
-row on the shared Google Sheet (:mod:`spx_noon.sheetsink`). Neither is a secret:
-the first is a document id and the second is a path to a key file. The key
-itself is never a config field — ``SPX_SHEETS_CREDENTIALS_JSON`` is read from
-the environment by that module alone, so it cannot reach
-``state/service-config.json``.
+``sheets_spreadsheet_id``, ``sheets_credentials``, and ``sheets_tab`` belong to
+the 16:20 wrap's row on the shared Google Sheet (:mod:`spx_noon.sheetsink`).
+None of them is a secret: the first is a document id, the second is a path to a
+key file, and the third is a tab title. The key itself is never a config field —
+``SPX_SHEETS_CREDENTIALS_JSON`` is read from the environment by that module
+alone, so it cannot reach ``state/service-config.json``. ``SPX_BRK_SHEETS_TAB``
+is not read here either: :mod:`spx_noon.wrap_run` resolves it in the wrap
+process, so the dashboard's tab is never copied into a config file.
 """
 from __future__ import annotations
 
@@ -173,6 +175,14 @@ class Config:
     #: ``state/sheets-service-account.json``. Blank is the default path. The key
     #: itself never belongs in this file; see :mod:`spx_noon.sheetsink`.
     sheets_credentials: str = ""
+
+    #: The tab the 16:20 wrap's row goes on, when this file picks it. Blank, and
+    #: whitespace-only, mean unset. The value is used exactly as written once the
+    #: ends are stripped: case and inner spaces are a tab title's own.
+    #: ``SPX_BRK_SHEETS_TAB`` in the wrap's environment wins over this field, and
+    #: an unset tab on a local wrap is still ``Derek Comp``; see
+    #: :func:`spx_noon.wrap_run.sheet_tab`.
+    sheets_tab: str = ""
 
     max_orders_per_min: int = 10
     min_replace_secs: float = 15.0

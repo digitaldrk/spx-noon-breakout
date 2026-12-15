@@ -28,12 +28,15 @@ PREFIXES = ("TASTYTRADE_", "SPX_NOON_")
 WORKER_NAMES = ("DATA", "BROKER", "MODE", "TASTY_DATA", "TASTY_ORDERS", "BROKER_ACCOUNT")
 
 #: The Google Sheets credential, in the three forms :mod:`spx_noon.sheetsink`
-#: looks for. A developer shell that exports any of them would otherwise let a
-#: wrap test read the operator's real service-account key and dial Google, so
-#: all three are cleared: the blob, the repo's own path variable, and the
-#: library-wide one.
+#: looks for, and the sheet tab :mod:`spx_noon.wrap_run` reads. A developer shell
+#: that exports any of the first three would otherwise let a wrap test read the
+#: operator's real service-account key and dial Google, so all three are cleared:
+#: the blob, the repo's own path variable, and the library-wide one.
+#: ``SPX_BRK_SHEETS_TAB`` is cleared for the same reason as ``DATA``: a shell
+#: that has it set (Candle reads the same name) would otherwise change which tab
+#: a wrap test believes it writes.
 OTHER_NAMES = ("SPX_SHEETS_CREDENTIALS_JSON", "SPX_SHEETS_CREDENTIALS",
-               "GOOGLE_APPLICATION_CREDENTIALS")
+               "GOOGLE_APPLICATION_CREDENTIALS", "SPX_BRK_SHEETS_TAB")
 
 #: The three names the fixture replaces instead of removing: a machine whose
 #: shell exports one of them (``run.sh`` exports ``SPX_NOON_HOME``) still has it
