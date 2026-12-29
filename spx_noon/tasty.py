@@ -25,10 +25,16 @@ from . import guard
 from .broker import Broker
 from .config import ORDER_PREFIX, SafetyError
 from .pricing import floor_tick
+from .reqmeter import ReqMeter
 from .strategy import Bar, OptQuote, Px
 
 ET = ZoneInfo("America/New_York")
 log = logging.getLogger("spx_noon.tasty")
+
+#: Every caller tag tastytrade counts, in the order the summary prints them.
+#: Parallels ``spx_noon.ib.IB_CALLERS`` where the operation maps 1:1; tastytrade
+#: has no separate qualify/contract_details step, so those tags are not here.
+TASTY_CALLERS = ("ensure_options", "spx", "historical", "chain", "open_orders", "accounts", "orders")
 
 CERT_HOST = "api.cert.tastyworks.com"
 PROD_HOST = "api.tastyworks.com"
@@ -279,12 +285,16 @@ class _Loop:
 
 
 class TastyBroker(Broker):
+    REQ_CALLERS = TASTY_CALLERS
+    _req_logger = log
+
     def __init__(self, cfg, *, data_session=None, order_session=None, session_factory=None,
                  transport=None, clock=_time.monotonic):
         cfg.validate()
         if cfg.broker != "tasty":
             raise SafetyError("TastyBroker is the tastytrade setup")
         self.cfg = cfg
+        self._reqs = ReqMeter(self.now(), TASTY_CALLERS)
         self.data_session = data_session
         self.order_session = order_session
         self.session_factory = session_factory
@@ -306,6 +316,7 @@ class TastyBroker(Broker):
         self._quotes: dict[tuple, OptQuote] = {}
         self._quote_lock = threading.Lock()
         self._want: set = set()
+        self._streamed: set = set()
         self._expiry: str | None = None
         self._feed_started = False
         self._stop = False
@@ -440,6 +451,12 @@ class TastyBroker(Broker):
 
     def disconnect(self):
         self._stop = True
+        meter = getattr(self, "_reqs", None)
+        if meter is not None:
+            try:
+                meter.flush(self.now(), log)
+            except Exception:  # noqa: BLE001
+                pass
         loop = self._loop
         if loop is None:
             return
@@ -492,6 +509,7 @@ class TastyBroker(Broker):
         _time.sleep(max(0.0, float(seconds)))
 
     def managed_accounts(self) -> list[str]:
+        self._count("other", "accounts")
         if self.transport is not None:
             self._accounts = [str(item) for item in getattr(self.transport, "accounts", []) or []]
             return list(self._accounts)
@@ -507,6 +525,7 @@ class TastyBroker(Broker):
         return [row for row in rows if not getattr(row, "is_closed", False)]
 
     def net_liquidation(self, account: str):
+        self._count("other", "accounts")
         if self.transport is not None:
             return getattr(self.transport, "net_liq", None)
         try:
@@ -527,6 +546,7 @@ class TastyBroker(Broker):
         return _finite(getattr(balances, "net_liquidating_value", None))
 
     def spx_hours(self):
+        self._count("other", "spx")
         if self.transport is not None and hasattr(self.transport, "spx_hours"):
             return self.transport.spx_hours()
         try:
@@ -557,6 +577,7 @@ class TastyBroker(Broker):
             return
         if self.clock() - self._index_at < self.cfg.poll_secs and all(sym in self._index for sym in symbols):
             return
+        self._count("other", "spx")
         rows = self._call(self._index_quotes(symbols))
         now = datetime.now(ET)
         for row in rows or []:
@@ -600,6 +621,7 @@ class TastyBroker(Broker):
         return self._bars("1m", days)
 
     def _bars(self, interval: str, days: int) -> list[Bar]:
+        self._count("other", "historical")
         if self.transport is not None:
             getter = getattr(self.transport, "bars", None)
             if callable(getter):
@@ -639,6 +661,7 @@ class TastyBroker(Broker):
     def chain_strikes(self, expiry: str):
         if expiry in self._strikes:
             return self._strikes[expiry]
+        self._count("other", "chain")
         if self.transport is not None:
             strikes = self.transport.chain_strikes(expiry)
             self._strikes[expiry] = strikes
@@ -720,6 +743,27 @@ class TastyBroker(Broker):
             self._loop = _Loop()
         asyncio.run_coroutine_threadsafe(_go(), self._loop.loop)
 
+    def _claim_pending(self) -> list[str]:
+        """Streamer symbols ``_want`` asks for that the stream has not sent yet.
+
+        Counted here, at the point the real subscribe is about to go out, not
+        when ``ensure_options`` merely changes what it wants -- the stream
+        never unsubscribes a strike that leaves ``_want`` (tastytrade keeps
+        the line open), so no unsubscribe is counted either; counting one
+        would claim a call that never happens.
+        """
+        pending = []
+        for key in list(self._want):
+            meta = self._book.get(key) or {}
+            symbol = meta.get("streamer")
+            if symbol and symbol not in self._streamed:
+                pending.append(symbol)
+                self._streamed.add(symbol)
+        if pending:
+            self._count("req", "ensure_options", len(pending))
+        self._note_subs(len(self._streamed))
+        return pending
+
     async def _feed(self):
         from tastytrade import DXLinkStreamer
         from tastytrade.dxfeed import Greeks, Quote
@@ -728,15 +772,8 @@ class TastyBroker(Broker):
         async with DXLinkStreamer(self.data_session) as streamer:
             self._streamer = streamer
             await streamer.subscribe(Quote, [INDEX, VIX])
-            subscribed: set[str] = set()
             while not self._stop:
-                pending = []
-                for key in list(self._want):
-                    meta = self._book.get(key) or {}
-                    symbol = meta.get("streamer")
-                    if symbol and symbol not in subscribed:
-                        pending.append(symbol)
-                        subscribed.add(symbol)
+                pending = self._claim_pending()
                 if pending:
                     await streamer.subscribe(Quote, pending)
                     await streamer.subscribe(Greeks, pending)
@@ -817,6 +854,7 @@ class TastyBroker(Broker):
         two or more accounts has no default, so preview has to name the same one."""
         payload = build_vertical_order(legs, action, int(qty), float(limit), tif)
         self._assert_order_session(self.order_session)
+        self._count("other", "orders")
         if self.transport is not None:
             result = self.transport.preview_order(self.order_session, payload)
             result.setdefault("order", payload)
@@ -850,10 +888,12 @@ class TastyBroker(Broker):
         return ticket_id
 
     def _wait_rate(self, kind: str, order_id=None):
-        wait = self.guard.wait_secs(kind, None if kind == "place" else order_id)
+        wait, reason = self.guard.wait_secs_reason(kind, None if kind == "place" else order_id)
         if wait > 0:
             if wait > 30:
+                log.info("throttle: %s rate limited, reason=%s delay=%.0fs", kind, reason, wait)
                 raise guard.GuardError(f"{kind} refused: rate limit, retry in {wait:.0f}s")
+            log.info("throttle: %s waiting, reason=%s delay=%.2fs", kind, reason, wait + 0.05)
             _time.sleep(wait + 0.05)
 
     def _gate(self, kind: str, *, action: str | None = None, limit: float | None = None, order_id=None) -> str:
@@ -875,6 +915,7 @@ class TastyBroker(Broker):
         ref = self._require_ref(order_ref)
         payload = build_vertical_order(legs, action, int(qty), float(limit), tif, external_id=ref)
         self._gate("place", action=action, limit=float(limit))
+        self._count("req", "orders")
         if self.transport is not None:
             order_id = str(self.transport.place_order(self.order_session, payload))
         else:
@@ -910,6 +951,7 @@ class TastyBroker(Broker):
             meta["legs"], meta["action"], int(meta["qty"]), float(limit), meta.get("tif") or "DAY",
             external_id=meta.get("ref"))
         self._gate("replace", action=meta["action"], limit=float(limit), order_id=str(meta["current"]))
+        self._count("req", "orders")
         if self.transport is not None:
             new_id = str(self.transport.replace_order(self.order_session, meta["current"], payload))
         else:
@@ -944,6 +986,7 @@ class TastyBroker(Broker):
 
     async def _account_for(self, account_number: str | None):
         if not self._account_objs:
+            self._count("other", "accounts")
             rows = await self._fetch_accounts()
             self._account_objs = {str(row.account_number): row for row in rows}
         if account_number and account_number in self._account_objs:
@@ -966,6 +1009,7 @@ class TastyBroker(Broker):
         if state["done"]:
             return
         self._gate("cancel", order_id=str(meta["current"]))
+        self._count("cancel", "orders")
         if self.transport is not None:
             self.transport.cancel_order(self.order_session, meta["current"])
             return
@@ -983,6 +1027,7 @@ class TastyBroker(Broker):
         meta = self.store.get("orders", {}).get(str(handle))
         if meta is None:
             raise KeyError(handle)
+        self._count("other", "open_orders")
         if self.transport is not None:
             order = self.transport.get_order(self.order_session, meta["current"])
         else:

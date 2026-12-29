@@ -5,17 +5,66 @@ Legs are (con_id, ratio). Ratio +1 is the long leg, −1 is the short leg.
 """
 from __future__ import annotations
 
+import logging
 import math
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from .pricing import TICK
+from .reqmeter import ReqMeter
 from .strategy import Bar, Px
 
 ET = ZoneInfo("America/New_York")
 
 
 class Broker:
+    #: Caller tags this broker counts through its shared :class:`ReqMeter`.
+    #: Empty here; ``IBBroker`` and ``TastyBroker`` each set their own.
+    REQ_CALLERS: tuple = ()
+    _req_logger = logging.getLogger("spx_noon.broker")
+
+    def _meter(self) -> ReqMeter:
+        meter = getattr(self, "_reqs", None)
+        if meter is None:
+            meter = self._reqs = ReqMeter(self.now(), self.REQ_CALLERS)
+        return meter
+
+    def _count(self, kind: str, caller: str, n: int = 1) -> None:
+        """Count ``n`` calls of ``kind`` by ``caller`` and log the window when due.
+
+        The due window is flushed before this call is counted, not after, so a
+        burst that straddles a window boundary is not split between the old
+        window's last request and the new window's first one.
+
+        Observational only: an error here is swallowed, never raised, so a
+        counting bug can never delay or break the call it is counting.
+        """
+        self._report_requests()
+        try:
+            self._meter().count(kind, caller, n, now=self.now())
+        except Exception:  # noqa: BLE001
+            return
+
+    def _note_subs(self, n: int) -> None:
+        try:
+            self._meter().note_subs(n)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _report_requests(self) -> None:
+        """Log the window once a minute of broker time has gone by.
+
+        Called from every counted site, so a quiet stretch still prints its
+        own near-zero line instead of waiting for the next request.
+        """
+        try:
+            meter = self._meter()
+            now = self.now()
+            if meter.due(now):
+                meter.flush(now, self._req_logger)
+        except Exception:  # noqa: BLE001
+            pass
+
     def connect(self): ...
     def ensure_connected(self) -> bool:
         return True

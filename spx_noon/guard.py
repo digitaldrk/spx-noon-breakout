@@ -51,15 +51,20 @@ class OrderGuard:
             self.last_replace.setdefault(str(order_id), self.clock())
 
     def wait_secs(self, kind: str, order_id: str | None = None) -> float:
+        return self.wait_secs_reason(kind, order_id)[0]
+
+    def wait_secs_reason(self, kind: str, order_id: str | None = None) -> tuple[float, str]:
+        """The wait, and whether it is the per-minute cap or the replace cooldown."""
         now = self.clock()
         while self.sent and now - self.sent[0] >= 60:
             self.sent.popleft()
-        wait = 0.0
-        if len(self.sent) >= self.max_per_min:
-            wait = 60 - (now - self.sent[0])
+        rate_wait = 60 - (now - self.sent[0]) if len(self.sent) >= self.max_per_min else 0.0
+        replace_wait = 0.0
         if kind == "replace" and order_id in self.last_replace:
-            wait = max(wait, self.min_replace_secs - (now - self.last_replace[order_id]))
-        return max(0.0, wait)
+            replace_wait = self.min_replace_secs - (now - self.last_replace[order_id])
+        if replace_wait > rate_wait:
+            return max(0.0, replace_wait), "min_replace_secs"
+        return max(0.0, rate_wait), "max_per_min"
 
     def authorize(self, kind: str, ticket_id: str | None, order_id: str | None = None) -> None:
         if not self.live:
