@@ -205,6 +205,14 @@ class Config:
     #: tests use so they never have to sleep.
     option_line_hold_s: float = 60.0
 
+    #: How many new request ids one ``ensure_options`` call may open: new
+    #: IBKR ``qualifyContracts``/``reqMktData`` calls, or new tastytrade
+    #: streamer symbols handed to one ``subscribe``. A signal-time band wider
+    #: than this does not open its whole budget's worth of request ids at
+    #: once; the rest catches up on the next loop tick. Interim pacing for
+    #: issue #57, ahead of the shared limiter issue #58 will add.
+    option_batch_size: int = 20
+
     def t(self, name: str) -> time:
         value = getattr(self, name)
         return value if isinstance(value, time) else _t(value)
@@ -334,6 +342,8 @@ class Config:
             raise ValueError("chain_band_pts must be positive")
         if self.option_line_hold_s < 0:
             raise ValueError("option_line_hold_s cannot be negative")
+        if self.option_batch_size <= 0:
+            raise ValueError("option_batch_size must be positive")
 
     def to_dict(self) -> dict:
         return asdict(self)

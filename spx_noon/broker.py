@@ -29,6 +29,11 @@ class Broker:
     def spx_bars_15m(self, days: int = 5) -> list[Bar]: ...
     def chain_strikes(self, expiry: str) -> list[float] | None: ...
     def ensure_options(self, expiry: str, strikes: list[float]): ...
+    def quotes_pending(self) -> bool:
+        """True while the last ``ensure_options`` has not yet caught up with
+        everything the band wants, so its quotes are not the full picture
+        yet. ``SimBroker`` and any broker with no pacing is never pending."""
+        return False
     def pin_options(self, expiry: str, legs):
         """IBKR keeps these ``(strike, right)`` lines until the pins are cleared.
 

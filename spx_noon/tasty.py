@@ -260,6 +260,35 @@ def _fill_price(order, action: str, fallback: float) -> float:
     return round(abs(avg), 4)
 
 
+def _pace_symbols(want, book, subscribed, batch_size, spot=None):
+    """Which new streamer symbols ``_feed`` sends to one ``subscribe`` call.
+
+    Pure: reads ``want`` (every ``(strike, right)`` key currently wanted),
+    ``book`` (key to chain metadata, including ``streamer``), and
+    ``subscribed`` (streamer symbols already sent to the feed), and mutates
+    none of them. At most ``batch_size`` new symbols are returned, nearest to
+    ``spot`` first when one is cached, so a wide reopen does not flush the
+    whole ``_want`` delta into one WebSocket message; the caller marks only
+    what it actually sends as subscribed, leaving the rest as candidates for
+    the feed's next 0.2s tick. Interim pacing for issue #57, ahead of the
+    shared limiter issue #58 will add.
+
+    Returns ``(symbols, remaining)``: the symbols to subscribe now, and how
+    many more wanted symbols are still unsubscribed after this batch.
+    """
+    batch_size = max(1, int(batch_size))
+    candidates = [key for key in want
+                 if (book.get(key) or {}).get("streamer") not in subscribed
+                 and (book.get(key) or {}).get("streamer")]
+    if spot:
+        candidates.sort(key=lambda key: (abs(key[0] - spot), key[0], key[1]))
+    else:
+        candidates.sort()
+    chosen = candidates[:batch_size]
+    symbols = [book[key]["streamer"] for key in chosen]
+    return symbols, len(candidates) - len(chosen)
+
+
 class _Loop:
     def __init__(self):
         self.loop = asyncio.new_event_loop()
@@ -306,6 +335,10 @@ class TastyBroker(Broker):
         self._quotes: dict[tuple, OptQuote] = {}
         self._quote_lock = threading.Lock()
         self._want: set = set()
+        #: Streamer symbols the feed has already sent to ``subscribe``, so
+        #: ``quotes_pending`` can tell a line that is still waiting its turn
+        #: in the pacing queue from one nobody asked the chain about.
+        self._subscribed: set = set()
         self._expiry: str | None = None
         self._feed_started = False
         self._stop = False
@@ -699,6 +732,18 @@ class TastyBroker(Broker):
         self._want = {(strike, right) for strike in want for right in ("C", "P")}
         self.start_streams()
 
+    def quotes_pending(self) -> bool:
+        """True while ``_feed`` still has a wanted symbol it has not yet sent
+        to one ``subscribe`` call — see ``_pace_symbols``."""
+        if self.transport is not None:
+            pending = getattr(self.transport, "quotes_pending", None)
+            return bool(pending()) if callable(pending) else False
+        for key in self._want:
+            symbol = (self._book.get(key) or {}).get("streamer")
+            if symbol and symbol not in self._subscribed:
+                return True
+        return False
+
     def start_streams(self):
         if self.transport is not None:
             starter = getattr(self.transport, "start_streams", None)
@@ -728,18 +773,19 @@ class TastyBroker(Broker):
         async with DXLinkStreamer(self.data_session) as streamer:
             self._streamer = streamer
             await streamer.subscribe(Quote, [INDEX, VIX])
-            subscribed: set[str] = set()
             while not self._stop:
-                pending = []
-                for key in list(self._want):
-                    meta = self._book.get(key) or {}
-                    symbol = meta.get("streamer")
-                    if symbol and symbol not in subscribed:
-                        pending.append(symbol)
-                        subscribed.add(symbol)
+                cached = self._index.get(INDEX)
+                spot = cached.value if cached is not None else None
+                batch_size = max(1, int(self.cfg.option_batch_size))
+                pending, remaining = _pace_symbols(
+                    self._want, self._book, self._subscribed, batch_size, spot)
                 if pending:
+                    self._subscribed.update(pending)
                     await streamer.subscribe(Quote, pending)
                     await streamer.subscribe(Greeks, pending)
+                    if remaining:
+                        log.info("subscribe paced: sent=%d remaining=%d batch<=%d",
+                                 len(pending), remaining, batch_size)
                 self._drain(streamer, Quote, Greeks)
                 await asyncio.sleep(0.2)
             self._streamer = None

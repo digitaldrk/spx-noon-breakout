@@ -352,6 +352,14 @@ class IBBroker(Broker):
             setattr(self, name, book)
         return book
 
+    def _store_set(self, name: str) -> set:
+        """A private set, created on first use. See ``_store``."""
+        book = getattr(self, name, None)
+        if book is None:
+            book = set()
+            setattr(self, name, book)
+        return book
+
     def _meter(self) -> _ReqMeter:
         meter = getattr(self, "_reqs", None)
         if meter is None:
@@ -530,12 +538,31 @@ class IBBroker(Broker):
             return set()
         return set(getattr(self, "_opt_pins", None) or ())
 
+    def _log_batch(self, caller: str, sent: int, remaining: int, batch_size: int) -> None:
+        """Batch size and timing for a paced call, feeding issue #60's counter.
+
+        Only logged when something was actually deferred to the next loop
+        tick: a call that fit inside one batch is not pacing, it is just a
+        normal, small request.
+        """
+        if remaining > 0:
+            log.info("%s paced: sent=%d remaining=%d batch<=%d", caller, sent, remaining, batch_size)
+
     def ensure_options(self, expiry, strikes):
         """Subscribe the lines the selector wants, cancel only what it dropped.
 
         A line is requested once and reused. Nothing is cancelled because the
         spot moved a little, and a pinned leg is never cancelled at all, so the
         5-second management loop stops opening new request ids.
+
+        Qualifying and requesting a whole signal-time band in one call is the
+        burst issue #57 paces: both the ``qualifyContracts`` fan-out and the
+        ``reqMktData`` loop open at most ``cfg.option_batch_size`` new request
+        ids per call, pins and the nearest-to-spot lines first. Whatever does
+        not fit catches up on the next ``ensure_options`` call — one of the
+        5-second management loop's own ticks — instead of all at once. This is
+        the interim per-batch pause issue #57 allows ahead of the shared
+        limiter issue #58 will add.
         """
         from ib_async import Option
         pins = self._pins_for(expiry)
@@ -552,22 +579,51 @@ class IBBroker(Broker):
             if key not in seen:
                 seen.add(key)
                 wanted.append(key)
-        missing = [key for key in wanted if key not in self._opt_contracts]
-        contracts = [
-            Option("SPX", expiry, strike, right, "SMART", multiplier="100", currency="USD",
-                   tradingClass="SPXW")
-            for strike, right in missing
-        ]
-        if contracts:
+        now = self.now()
+        spot = _f(self.spx_px().value)
+        # Nearest first, as before: on a slow TWS the money strikes arrive
+        # first. A pin is never behind an unpinned line, paced or not.
+        nearest = (lambda key: (abs(key[0] - spot), key[0], key[1])) if spot and spot > 0 \
+            else (lambda key: (0.0, key[0], key[1]))
+
+        def priority(key):
+            return (key not in pins, nearest(key))
+
+        batch_size = max(1, int(self.cfg.option_batch_size))
+        attempted = self._store_set("_opt_attempted")
+
+        def qualify_priority(key):
+            # A key already tried and still missing has failed to qualify; it
+            # must not keep parking at the front of every batch ahead of a key
+            # nobody has asked IBKR about yet, or one bad strike starves the
+            # rest of the band forever (#57).
+            return (key not in pins, key in attempted, nearest(key))
+
+        missing = sorted((key for key in wanted if key not in self._opt_contracts), key=qualify_priority)
+        to_qualify = missing[:batch_size]
+        if to_qualify:
+            contracts = [
+                Option("SPX", expiry, strike, right, "SMART", multiplier="100", currency="USD",
+                       tradingClass="SPXW")
+                for strike, right in to_qualify
+            ]
             # qualifyContracts fans out to one reqContractDetails per contract,
             # so the count is the batch size, not the call.
             self._count("other", "qualify", len(contracts))
             for contract in self.ib.qualifyContracts(*contracts):
                 if contract is not None and getattr(contract, "conId", 0):
                     self._opt_contracts[(float(contract.strike), contract.right)] = contract
+            attempted.update(to_qualify)
+            self._log_batch("qualify", len(to_qualify), len(missing) - len(to_qualify), batch_size)
+        # Still missing after this batch, and never attempted: the band has
+        # candidates no one has asked about yet, as opposed to a line that was
+        # tried and failed to qualify. ``quotes_pending`` reads this so the
+        # runner does not commit a decision to a band that has not been asked
+        # for in full at least once (#57).
+        self._opt_unexplored = any(
+            key not in attempted for key in missing if key not in self._opt_contracts
+        )
         known = self._opt_contracts
-        now = self.now()
-        spot = _f(self.spx_px().value)
         since = self._store("_opt_since")
         cold = self._store("_opt_cold")
         selected = select_option_lines(
@@ -591,19 +647,29 @@ class IBBroker(Broker):
                 self.ib.cancelMktData(contract)
             del self._opt_tickers[key]
             since.pop(key, None)
-        # Nearest first, as before: on a slow TWS the money strikes arrive first.
-        nearest = (lambda key: (abs(key[0] - spot), key[0], key[1])) if spot and spot > 0 \
-            else (lambda key: (0.0, key[0], key[1]))
-        for key in sorted(keep, key=nearest):
-            if key in self._opt_tickers:
-                continue
-            contract = known.get(key)
-            if contract is None:
-                continue
+        to_request = sorted(
+            (key for key in keep if key not in self._opt_tickers and known.get(key) is not None),
+            key=priority,
+        )
+        batch = to_request[:batch_size]
+        for key in batch:
+            contract = known[key]
             self._count("req", "ensure_options")
             self._opt_tickers[key] = self.ib.reqMktData(contract, "", False, False)
             since[key] = now
+        self._log_batch("reqMktData", len(batch), len(to_request) - len(batch), batch_size)
+        self._opt_pending = self._opt_unexplored or bool(to_request[batch_size:])
         self._report_requests()
+
+    def quotes_pending(self) -> bool:
+        """True while the last ``ensure_options`` has not yet asked IBKR about
+        (qualify) or requested (``reqMktData``) every line the band wants.
+
+        A line that was asked about and failed to qualify does not count, so
+        one contract IBKR will never qualify cannot hold a decision hostage
+        forever — see the attempted-set comment in ``ensure_options``.
+        """
+        return bool(getattr(self, "_opt_pending", False))
 
     def option_quotes(self):
         out = {}

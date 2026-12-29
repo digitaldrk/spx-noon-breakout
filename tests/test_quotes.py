@@ -26,10 +26,11 @@ from spx_noon.runner import (
     _State,
     _ensure_position_quotes,
     _load_saved,
+    _maybe_enter,
     _poll_working,
     run_session,
 )
-from spx_noon.strategy import Px
+from spx_noon.strategy import OptQuote, Px, build_order_plan, qualifies
 
 from test_rules import levels, today_call_bars
 from test_session import _quotes
@@ -66,6 +67,19 @@ def test_the_hold_default_is_sixty_seconds_and_the_config_can_zero_it():
         assert "option_line_hold_s" in str(exc)
     else:
         raise AssertionError("a negative hold has to be refused")
+
+
+def test_the_batch_size_defaults_positive_and_refuses_zero_or_negative():
+    assert Config(broker="sim", mode="paper").option_batch_size == 20
+    Config(broker="sim", mode="paper", option_batch_size=1).validate()
+    for bad in (0, -1):
+        cfg = Config(broker="sim", mode="paper", option_batch_size=bad)
+        try:
+            cfg.validate()
+        except ValueError as exc:
+            assert "option_batch_size" in str(exc)
+        else:
+            raise AssertionError("a non-positive batch size has to be refused")
 
 
 def test_a_repeated_call_wants_exactly_what_is_already_subscribed():
@@ -241,6 +255,21 @@ def _ib(tmp_path, *, lines=120, hold_s=OPTION_LINE_HOLD_S, spot=7000.0):
     return broker, broker.ib, market
 
 
+def _drain(broker, market, expiry, strikes, *, calls=20, step=5.0):
+    """Stand in for however many 5-second loop ticks a paced band now takes.
+
+    Issue #57 caps the new qualify/reqMktData calls one ``ensure_options``
+    call may open at ``cfg.option_batch_size``, so a band wider than that no
+    longer finishes subscribing on the first call. Tests that want the band
+    fully settled, the way one synchronous call used to leave it, call this
+    instead.
+    """
+    for _ in range(calls):
+        broker.ensure_options(expiry, strikes)
+        market.tick(step)
+    return broker._opt_tickers
+
+
 def _windows(records):
     """``(minutes, reqMktData, per minute)`` out of every summary line logged."""
     out = []
@@ -257,8 +286,13 @@ def test_the_old_double_call_pattern_stops_opening_new_request_ids(tmp_path, cap
     legs = [(6980.0, "P"), (7015.0, "P")]
     broker.pin_options(EXPIRY, legs)
     broker.ensure_options(EXPIRY, BAND)
-    assert ib.req == 120 and ib.cancel == 0        # 122 lines, 120 of budget
-    assert ib.requested[:2] == [(7000.0, "C"), (7000.0, "P")]   # nearest first
+    # Issue #57: one signal-time call opens at most the configured batch, not
+    # the whole 122-line band, and nothing is cancelled while it ramps up.
+    assert ib.req == broker.cfg.option_batch_size and ib.cancel == 0
+    assert ib.requested[:2] == [(7015.0, "P"), (6980.0, "P")]   # pins first, nearest pin first
+    _drain(broker, market, EXPIRY, BAND)            # the rest catches up over ticks
+    assert ib.cancel == 0
+    assert len(broker._opt_tickers) == 120          # 122 lines, 120 of budget
     opening = ib.req
     broker._reqs.flush(market.now())               # measure the loop, not the open
     started = market.now()
@@ -288,7 +322,7 @@ def test_the_position_path_cancels_the_band_once_and_never_re_requests_it(tmp_pa
     broker, ib, market = _ib(tmp_path)
     legs = [(6980.0, "P"), (7015.0, "P")]
     broker.pin_options(EXPIRY, legs)
-    broker.ensure_options(EXPIRY, BAND)
+    _drain(broker, market, EXPIRY, BAND)
     ib.req = ib.cancel = 0
     for _ in range(12):                            # the loops inside the 60s hold
         broker.ensure_options(EXPIRY, [strike for strike, _right in legs])
@@ -364,6 +398,214 @@ def test_a_reconnect_is_the_only_thing_that_drops_the_local_book(tmp_path):
     assert broker.ensure_connected() is True
     assert broker._opt_tickers == {} and broker._opt_since == {}
     assert broker._opt_cold == {}
+
+
+# --------------------------------------------------------------------------
+# Issue #57: pacing the signal-time burst
+# --------------------------------------------------------------------------
+
+def test_a_wide_band_is_capped_at_the_configured_batch_size(tmp_path, caplog):
+    """Criterion 1: no more than the configured burst goes out in one call."""
+    broker, ib, market = _ib(tmp_path)
+    broker.cfg.option_batch_size = 15
+    with caplog.at_level("INFO", logger="spx_noon.ib"):
+        broker.ensure_options(EXPIRY, BAND)
+    assert ib.req == 15 and ib.cancel == 0
+    lines = [rec.message for rec in caplog.records if "paced:" in rec.message]
+    assert any(line.startswith("qualify paced: sent=15 remaining=") for line in lines)
+    assert all("batch<=15" in line for line in lines)
+    # The rest of the band is still missing after one call, and shows up once
+    # the next loop tick calls ensure_options again.
+    assert len(broker._opt_tickers) == 15
+    market.tick(5)
+    broker.ensure_options(EXPIRY, BAND)
+    assert ib.req == 30
+    assert len(broker._opt_tickers) == 30
+
+
+def test_a_failing_qualify_does_not_starve_the_rest_of_the_band(tmp_path):
+    """A contract IBKR will never qualify must not park at the front of every
+    batch forever: it only gets one slot per pass, and farther, perfectly
+    good contracts still make progress behind it."""
+    broker, ib, market = _ib(tmp_path)
+    broker.cfg.option_batch_size = 1
+    bad = (6995.0, "C")
+    real_qualify = ib.qualifyContracts
+
+    def _flaky(*contracts):
+        out = []
+        for contract in real_qualify(*contracts):
+            if (float(contract.strike), contract.right) == bad:
+                contract.conId = 0        # IBKR refuses to qualify this one
+            out.append(contract)
+        return out
+
+    ib.qualifyContracts = _flaky
+    strikes = [6990.0, 6995.0, 7000.0]
+    assert broker.quotes_pending() is False       # nothing asked about yet
+    for _ in range(20):
+        broker.ensure_options(EXPIRY, strikes)
+        market.tick(5)
+    # Every strike but the perpetually-failing one is qualified and subscribed.
+    assert bad not in broker._opt_contracts and bad not in broker._opt_tickers
+    good = [(6990.0, "C"), (6990.0, "P"), (6995.0, "P"), (7000.0, "C"), (7000.0, "P")]
+    assert all(key in broker._opt_contracts for key in good)
+    assert all(key in broker._opt_tickers for key in good)
+    # A full pass over the band has happened, even though one line never
+    # qualified, so the runner is not held hostage waiting for it forever.
+    assert broker.quotes_pending() is False
+
+
+def test_a_small_request_is_never_paced(tmp_path, caplog):
+    """A call that already fits inside one batch is not pacing: no log line."""
+    broker, ib, _market = _ib(tmp_path)
+    broker.cfg.option_batch_size = 15
+    with caplog.at_level("INFO", logger="spx_noon.ib"):
+        broker.ensure_options(EXPIRY, [7000.0, 7005.0])
+    assert ib.req == 4 and ib.cancel == 0
+    assert not [rec.message for rec in caplog.records if "paced:" in rec.message]
+
+
+def test_a_paced_drain_converges_to_the_same_lines_as_before_pacing(tmp_path):
+    """Criterion 1: pacing changes when a line is requested, never which ones."""
+    legs = [(6980.0, "P"), (7015.0, "P")]
+    paced, ib_paced, market_paced = _ib(tmp_path / "paced")
+    paced.cfg.option_batch_size = 7
+    paced.pin_options(EXPIRY, legs)
+    _drain(paced, market_paced, EXPIRY, BAND, calls=40)
+
+    unpaced, ib_unpaced, _market_unpaced = _ib(tmp_path / "unpaced")
+    unpaced.cfg.option_batch_size = 1_000_000
+    unpaced.pin_options(EXPIRY, legs)
+    unpaced.ensure_options(EXPIRY, BAND)
+
+    assert set(paced._opt_tickers) == set(unpaced._opt_tickers)
+    assert len(paced._opt_tickers) == 120
+    assert ib_unpaced.cancel == 0 and ib_paced.cancel == 0
+
+
+def _quoting_ib(tmp_path, *, spot=7000.0):
+    """``_ib`` plus a ``reqMktData`` that answers with a real, strike-shaped
+    quote, so ``build_order_plan`` has something to pick a strike from."""
+    broker, ib, market = _ib(tmp_path, spot=spot)
+
+    def _quoted(contract, *args):
+        strike = float(contract.strike)
+        right = contract.right
+        distance = strike - spot
+        raw = 0.5 - distance / 200.0 if right == "C" else 0.5 + distance / 200.0
+        magnitude = max(0.02, min(0.98, raw))
+        greeks = SimpleNamespace(impliedVol=0.15, delta=magnitude if right == "C" else -magnitude)
+        # Deeper in the money costs more, same direction the delta above uses.
+        price = max(0.05, 50.0 - distance * 0.3) if right == "C" else max(0.05, 50.0 + distance * 0.3)
+        ib.req += 1
+        ib.requested.append((strike, right))
+        return SimpleNamespace(contract=contract, bid=price, ask=price + 0.2, last=None,
+                               volume=10, time=None, marketDataType=1, modelGreeks=greeks)
+
+    ib.reqMktData = _quoted
+    return broker, ib, market
+
+
+def test_a_paced_band_builds_the_same_order_plan_as_an_unpaced_one(tmp_path):
+    """Criterion 1, as the issue's own validation asks: paced or not,
+    ``build_order_plan`` picks the same plan from whatever the band settles on."""
+    bars, pdh, pdl = levels()
+    today = today_call_bars()
+    bo = qualifies(today[-2], bars + today, pdh, pdl)
+    spot = 7000.0
+
+    paced, _ib_paced, market_paced = _quoting_ib(tmp_path / "paced", spot=spot)
+    paced.cfg.option_batch_size = 10
+    _drain(paced, market_paced, EXPIRY, BAND, calls=30)
+
+    unpaced, _ib_unpaced, _market_unpaced = _quoting_ib(tmp_path / "unpaced", spot=spot)
+    unpaced.cfg.option_batch_size = 1_000_000
+    unpaced.ensure_options(EXPIRY, BAND)
+
+    assert set(paced._opt_tickers) == set(unpaced._opt_tickers)
+    paced_plan, paced_reason = build_order_plan(bo, paced.option_quotes(), spot)
+    unpaced_plan, unpaced_reason = build_order_plan(bo, unpaced.option_quotes(), spot)
+    assert paced_reason == unpaced_reason
+    assert paced_plan is not None
+    assert (paced_plan.direction, paced_plan.long_strike, paced_plan.short_strike,
+            paced_plan.width, round(paced_plan.limit, 4)) == (
+        unpaced_plan.direction, unpaced_plan.long_strike, unpaced_plan.short_strike,
+        unpaced_plan.width, round(unpaced_plan.limit, 4))
+
+
+class _StagedBand(SimBroker):
+    """A band that reveals a narrow, wrong-strike quote set first, then the
+    full one — standing in for a real broker whose paced qualify/subscribe
+    calls have not yet caught up with the whole decision band. ``pending``
+    is the broker's own honest ``quotes_pending`` answer, flipped by the test
+    the way the real pacing would flip it once a full pass finishes."""
+
+    def __init__(self, *args, full, partial, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._full = full
+        self._partial = partial
+        self.pending = True
+        self.ensure_calls = 0
+
+    def ensure_options(self, expiry, strikes):
+        self.ensure_calls += 1
+
+    def option_quotes(self):
+        return dict(self._partial if self.pending else self._full)
+
+    def quotes_pending(self):
+        return self.pending
+
+
+def test_maybe_enter_does_not_commit_a_plan_from_a_still_pending_band(tmp_path):
+    """Criterion 1: a plan ``build_order_plan`` can already build from a
+    partial band must not be the decision while the broker reports more of
+    the band is still on its way — only once it settles may the runner act,
+    and it must act on the plan the full band gives, not the partial one."""
+    bars, pdh, pdl = levels()
+    today = today_call_bars()
+    bo = qualifies(today[-2], bars + today, pdh, pdl)
+    assert bo is not None and bo.right == "C"
+
+    full_quotes = {
+        (7000.0, "C"): OptQuote(14.5, 15.5, delta=0.50, con_id=70001),
+        (7000.0, "P"): OptQuote(14.5, 15.5, delta=-0.50, con_id=70002),
+        (6800.0, "C"): OptQuote(80.0, 80.2, delta=0.95, con_id=68001),
+        (6830.0, "C"): OptQuote(55.0, 55.2, delta=0.60, con_id=68301),
+        (6950.0, "C"): OptQuote(40.0, 40.2, delta=0.74, con_id=69501),
+        (6980.0, "C"): OptQuote(28.0, 28.2, delta=0.40, con_id=69801),
+    }
+    partial_quotes = {key: q for key, q in full_quotes.items()
+                      if key not in {(6950.0, "C"), (6980.0, "C")}}
+
+    # The two bands really do disagree on the strike, or this test proves nothing.
+    wrong_plan, _ = build_order_plan(bo, partial_quotes, 7000.0)
+    right_plan, _ = build_order_plan(bo, full_quotes, 7000.0)
+    assert wrong_plan is not None and right_plan is not None
+    assert wrong_plan.long_strike != right_plan.long_strike
+
+    noon = datetime(2026, 10, 28, 12, 0, tzinfo=ET)
+    cfg = Config(broker="sim", mode="paper", base_dir=str(tmp_path),
+                 decision_grace_s=90, loop_interval_s=5)
+    broker = _StagedBand(noon, bars + today, {}, spot=7000.0,
+                        full=full_quotes, partial=partial_quotes)
+    notifier = Notifier(cfg.home / "logs")
+    out = Outputs(cfg.state_dir)
+    state = _State()
+
+    for _ in range(3):                             # still paced-filling the band
+        _maybe_enter(cfg, broker, notifier, out, state, broker.account, [noon])
+        assert state.working is None and not broker.placed
+        assert noon not in state.consumed
+        broker.t = broker.t + timedelta(seconds=cfg.loop_interval_s)
+
+    broker.pending = False                         # the band has settled
+    _maybe_enter(cfg, broker, notifier, out, state, broker.account, [noon])
+    buys = [order for order in broker.placed if order["action"] == "BUY"]
+    assert len(buys) == 1
+    assert state.working["order_plan"].long_strike == right_plan.long_strike
+    assert state.working["order_plan"].long_strike != wrong_plan.long_strike
 
 
 # --------------------------------------------------------------------------
