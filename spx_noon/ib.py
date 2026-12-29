@@ -8,9 +8,10 @@ and ``alerts`` connect read-only on 7497 and never send.
 Orders carry orderRef SPXNOON-. The bot never modifies an order that does not.
 Entry orders are DAY. Exits are DAY sells at the spread bid.
 
-Every call that takes a reqId is counted by caller and summarised every five
-minutes, so a paper log shows the market-data request rate without any account
-id, order ref, or con id in it.
+Every call that takes a reqId, every account read, and every order action is
+counted by caller through the shared :class:`~spx_noon.reqmeter.ReqMeter` and
+summarised once a minute, so a paper log shows the request rate without any
+account id, order ref, or con id in it.
 """
 from __future__ import annotations
 
@@ -30,12 +31,14 @@ from .config import (
     log_order,
     redact_account,
 )
+from .reqmeter import ReqMeter
 from .strategy import Bar, OptQuote, Px
 
 log = logging.getLogger("spx_noon.ib")
 
-#: How often the request summary goes to the log, in seconds of broker time.
-REQ_LOG_EVERY_S = 300.0
+#: Every caller tag IBKR counts, in the order the summary prints them.
+IB_CALLERS = ("ensure_options", "spx", "qualify", "historical", "chain",
+              "contract_details", "open_orders", "accounts", "orders")
 
 #: Seconds a line stays subscribed after it leaves the wanted set. IBKR passes
 #: ``Config.option_line_hold_s``, which defaults to this. Tastytrade does not.
@@ -138,68 +141,6 @@ def select_option_lines(candidates, *, spot, now, budget, subscribed_at=(), pinn
             break
         keep.add(key)
     return Selection(frozenset(keep), {key: since for key, since in cold.items() if key in keep})
-
-
-class _ReqMeter:
-    """Counts the IB calls that take a reqId, by caller.
-
-    Only call counts and the length of the window are kept, so the summary line
-    carries no account id, no order ref, and no con id. ``reqMktData`` and
-    ``cancelMktData`` are counted apart, since they are the pair that churned;
-    the other reqId callers are counted together as ``other`` so one line shows
-    the split.
-    """
-
-    #: Every caller tag, in the order the summary prints them.
-    CALLERS = ("ensure_options", "spx", "qualify", "historical", "chain",
-               "contract_details", "open_orders")
-
-    def __init__(self, started, every_s: float = REQ_LOG_EVERY_S):
-        self.started = started
-        self.every_s = float(every_s)
-        self.req: dict[str, int] = {}
-        self.cancel: dict[str, int] = {}
-        self.other: dict[str, int] = {}
-
-    def _book(self, kind: str) -> dict:
-        return {"req": self.req, "cancel": self.cancel, "other": self.other}[kind]
-
-    def count(self, kind: str, caller: str, n: int = 1) -> None:
-        book = self._book(kind)
-        book[caller] = book.get(caller, 0) + int(n)
-
-    def due(self, now) -> bool:
-        return (now - self.started).total_seconds() >= self.every_s
-
-    def summary(self, now) -> str:
-        minutes = max((now - self.started).total_seconds(), 0.0) / 60.0
-        reqs, cancels = sum(self.req.values()), sum(self.cancel.values())
-        others = sum(self.other.values())
-
-        def rate(total: int) -> float:
-            return total / minutes if minutes > 0 else 0.0
-
-        split = []
-        for caller in self.CALLERS:
-            shown = " ".join(
-                f"{label}={self._book(kind).get(caller, 0)}"
-                for kind, label in (("req", "req"), ("cancel", "cancel"), ("other", "calls"))
-                if self._book(kind).get(caller, 0)
-            )
-            split.append(f"{caller} {shown or '0'}")
-        return (f"market data over {minutes:.1f} min: reqMktData {reqs} ({rate(reqs):.1f}/min) "
-                f"cancelMktData {cancels} ({rate(cancels):.1f}/min) other reqIds {others}; "
-                + ", ".join(split))
-
-    def flush(self, now, logger=log) -> str:
-        """Log the window and start a new one."""
-        line = self.summary(now)
-        logger.info("%s", line)
-        self.started = now
-        self.req.clear()
-        self.cancel.clear()
-        self.other.clear()
-        return line
 
 
 def _f(value):
@@ -317,6 +258,9 @@ def _dial_port(cfg) -> int:
 
 
 class IBBroker(Broker):
+    REQ_CALLERS = IB_CALLERS
+    _req_logger = log
+
     def __init__(self, cfg):
         cfg.validate()
         if cfg.broker != "ibkr":
@@ -335,7 +279,7 @@ class IBBroker(Broker):
         self._opt_cold: dict = {}
         self._opt_pins: set = set()
         self._opt_pin_expiry = ""
-        self._reqs = _ReqMeter(self.now())
+        self._reqs = ReqMeter(self.now(), IB_CALLERS)
         self._trades: dict = {}
         self.spx = None
         self.verified_account: str | None = None
@@ -351,29 +295,6 @@ class IBBroker(Broker):
             book = {}
             setattr(self, name, book)
         return book
-
-    def _meter(self) -> _ReqMeter:
-        meter = getattr(self, "_reqs", None)
-        if meter is None:
-            meter = self._reqs = _ReqMeter(self.now())
-        return meter
-
-    def _count(self, kind: str, caller: str, n: int = 1) -> None:
-        """Count ``n`` reqId-taking calls and log the window when it is up."""
-        self._meter().count(kind, caller, n)
-        self._report_requests()
-
-    def _report_requests(self) -> None:
-        """Log the window once five minutes of broker time have gone by.
-
-        Called on every ``ensure_options`` as well as on every count, so a quiet
-        stretch — which is the whole point of this change — still prints its own
-        near-zero line instead of waiting for the next request.
-        """
-        meter = self._meter()
-        now = self.now()
-        if meter.due(now):
-            meter.flush(now, log)
 
     def _on_error(self, reqId, code, msg, contract):
         from .broker import ET
@@ -447,9 +368,11 @@ class IBBroker(Broker):
         self.ib.sleep(seconds)
 
     def managed_accounts(self):
+        self._count("other", "accounts")
         return list(self.ib.managedAccounts())
 
     def net_liquidation(self, account):
+        self._count("other", "accounts")
         for row in self.ib.accountSummary(account):
             if row.tag == "NetLiquidation" and row.currency in ("USD", "BASE", ""):
                 return _f(row.value)
@@ -603,6 +526,7 @@ class IBBroker(Broker):
             self._count("req", "ensure_options")
             self._opt_tickers[key] = self.ib.reqMktData(contract, "", False, False)
             since[key] = now
+        self._note_subs(len(self._opt_tickers))
         self._report_requests()
 
     def option_quotes(self):
@@ -632,6 +556,7 @@ class IBBroker(Broker):
         ]
         order = LimitOrder(action, int(qty), float(limit), tif=tif, account=account, transmit=True,
                            orderRef=order_ref)
+        self._count("req", "orders")
         trade = self.ib.placeOrder(bag, order)
         self._trades[order.orderId] = trade
         log_order(self.cfg, logging.INFO, "placed %s %s x%s limit %.2f ref %s acct ...%s",
@@ -662,6 +587,7 @@ class IBBroker(Broker):
             return
         if not trade.isDone():
             log_order(self.cfg, logging.INFO, "cancelling order %s", handle)
+            self._count("cancel", "orders")
             self.ib.cancelOrder(trade.order)
 
     def order_state(self, handle):

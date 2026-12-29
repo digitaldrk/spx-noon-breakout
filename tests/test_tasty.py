@@ -1,6 +1,8 @@
 """Tastytrade broker: config defaults, credential split, and order locks."""
+import asyncio
 import json
 import sys
+import threading
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -20,6 +22,7 @@ from spx_noon.strategy import OptQuote
 from spx_noon.tasty import (
     CERT_HOST,
     PROD_HOST,
+    TASTY_CALLERS,
     TastyBroker,
     _pad_occ,
     build_vertical_order,
@@ -368,6 +371,162 @@ def test_rate_limit_counts_place_replace_and_cancel(tmp_path):
     with pytest.raises(GuardError, match="rate"):
         broker.cancel(first)
     assert transport.cancelled == []
+    # The 9 placed plus the 1 replace are counted; the two refused calls are not.
+    assert broker._reqs.req == {"orders": 10}
+    assert broker._reqs.cancel == {}
+
+
+def test_throttle_logs_its_reason_and_delay(tmp_path, monkeypatch, caplog):
+    """Requirement 4: a throttled order call logs why and for how long."""
+    waits, overs = _broker(tmp_path), _broker(tmp_path)
+    waiting, _transport_a = waits
+    over, _transport_b = overs
+    slept = []
+
+    def fake_sleep(seconds):
+        slept.append(seconds)
+        waiting.clock.t += seconds   # a mocked sleep still has to advance the clock it waited on
+
+    monkeypatch.setattr("spx_noon.tasty._time.sleep", fake_sleep)
+    for i in range(10):
+        waiting.place_combo(ROOT_LEGS, "BUY", 1, 12.10, "5WT12345", f"SPXNOON-20261028-{i}")
+        over.place_combo(ROOT_LEGS, "BUY", 1, 12.10, "5WT12345", f"SPXNOON-20261028-{i}")
+    waiting.clock.t += 35          # a short wait: 60 - 35 = 25s, under the raise threshold
+    with caplog.at_level("INFO", logger="spx_noon.tasty"):
+        waiting.place_combo(ROOT_LEGS, "BUY", 1, 12.10, "5WT12345", "SPXNOON-20261028-wait")
+    assert slept and slept[0] == pytest.approx(25.05, abs=0.01)
+    waited = [rec.message for rec in caplog.records if rec.message.startswith("throttle:")]
+    assert any("place" in line and "delay=25" in line and "reason=max_per_min" in line
+               for line in waited)
+    with caplog.at_level("INFO", logger="spx_noon.tasty"), pytest.raises(GuardError, match="rate"):
+        over.place_combo(ROOT_LEGS, "BUY", 1, 12.10, "5WT12345", "SPXNOON-20261028-over")
+    refused = [rec.message for rec in caplog.records if rec.message.startswith("throttle:")
+               and "delay=60" in rec.message]
+    assert any("place" in line and "reason=max_per_min" in line for line in refused)
+
+
+def test_throttle_logs_the_replace_cooldown_reason_not_the_per_minute_cap(tmp_path, monkeypatch, caplog):
+    """Requirement 4: a too-soon replace is throttled by ``min_replace_secs``, not the
+    rolling-minute cap, and the log must say which one actually applied."""
+    broker, _transport = _broker(tmp_path)
+    first = broker.place_combo(ROOT_LEGS, "BUY", 1, 12.10, "5WT12345", REF)
+    slept = []
+
+    def fake_sleep(seconds):
+        slept.append(seconds)
+        broker.clock.t += seconds
+
+    monkeypatch.setattr("spx_noon.tasty._time.sleep", fake_sleep)
+    broker.clock.t += 1   # one order sent, nowhere near the 10/min cap; too soon to replace
+    with caplog.at_level("INFO", logger="spx_noon.tasty"):
+        broker.replace_combo(first, 12.05)
+    assert slept and slept[0] == pytest.approx(14.05, abs=0.01)
+    waited = [rec.message for rec in caplog.records if rec.message.startswith("throttle:")]
+    assert any("replace" in line and "reason=min_replace_secs" in line for line in waited)
+    assert not any("reason=max_per_min" in line for line in waited)
+
+
+_BARE_TASTY_NOW = datetime(2026, 10, 28, 12, 0, tzinfo=ZoneInfo("America/New_York"))
+
+
+def _bare_tasty(tmp_path, *, lines=20, now=None):
+    """``TastyBroker`` without a real session, the way ``test_quotes.py`` builds ``IBBroker``.
+
+    ``_call`` never runs the coroutine it is handed — it just closes it and hands
+    back the next canned response — so no socket, credential, or event loop is
+    needed to drive ``managed_accounts``, ``net_liquidation``, and ``chain_strikes``.
+    """
+    now = now if now is not None else _BARE_TASTY_NOW
+    cfg = Config(broker="tasty", mode="dry", base_dir=str(tmp_path), max_option_lines=lines)
+    cfg.ensure_dirs()
+    broker = TastyBroker.__new__(TastyBroker)
+    broker.cfg = cfg
+    broker.transport = None
+    broker.session_factory = None
+    broker.data_session = object()
+    broker.order_session = object()
+    broker._loop = None
+    broker._redact = None
+    broker._secrets = []
+    broker._accounts = []
+    broker._account_objs = {}
+    broker._index = {}
+    broker._index_at = -1e9
+    broker._strikes = {}
+    broker._book = {}
+    broker._quotes = {}
+    broker._quote_lock = threading.Lock()
+    broker._want = set()
+    broker._streamed = set()
+    broker._expiry = None
+    broker._feed_started = False
+    broker._stop = False
+    broker.ticket = None
+    broker.now = lambda: now
+    return broker
+
+
+def _chain_book(strikes):
+    book = {}
+    for strike in strikes:
+        for right in ("C", "P"):
+            book[(strike, right)] = {
+                "occ": f"SPXW  261028{right}{int(strike * 1000):08d}",
+                "streamer": f".SPXW261028{right}{strike:g}",
+            }
+    return book
+
+
+def test_the_tasty_counter_splits_the_callers_and_logs_no_identifiers(tmp_path):
+    """Criterion 1: tastytrade counts and redacts the same way IBKR does."""
+    broker = _bare_tasty(tmp_path)
+    book = _chain_book([7000.0, 7005.0, 7010.0])
+    responses = iter([[], None, ([7000.0, 7005.0, 7010.0], book)])
+
+    def fake_call(coro, timeout=60):
+        coro.close()
+        return next(responses)
+
+    broker._call = fake_call
+    broker.managed_accounts()
+    broker.net_liquidation("5WT12345")
+    broker.ensure_options("20261028", [7000.0, 7005.0])     # chain lookup; wants 4 lines
+    # The stream claims what is wanted exactly when it is about to subscribe
+    # it for real -- this is the point ``_feed`` counts from.
+    pending = broker._claim_pending()
+    assert sorted(pending) == sorted(book[k]["streamer"] for k in (
+        (7000.0, "C"), (7000.0, "P"), (7005.0, "C"), (7005.0, "P")))
+    counts = broker._reqs
+    assert counts.req == {"ensure_options": 4}
+    assert counts.other == {"accounts": 2, "chain": 1}
+    line = counts.summary(broker.now())
+    assert "total 7" in line
+    assert "req 4 (0.0/min)" in line and "cancel 0 (0.0/min)" in line
+    assert "ensure_options req=4" in line
+    assert "accounts calls=2" in line and "chain calls=1" in line
+    assert "spx 0" in line and "orders 0" in line
+    assert "option subs now=4 peak=4" in line
+    # Every counted call here landed at the same broker-time instant.
+    assert "peak/s 7" in line
+    assert "5WT12345" not in line and "SPXNOON" not in line
+
+    # Dropping a line and adding another: tastytrade's stream never sends an
+    # unsubscribe for the dropped line, so none is counted; the new line is
+    # claimed and counted as a req the next time the stream claims pending.
+    broker.ensure_options("20261028", [7005.0, 7010.0])
+    pending = broker._claim_pending()
+    assert sorted(pending) == sorted(
+        [book[(7010.0, "C")]["streamer"], book[(7010.0, "P")]["streamer"]])
+    assert counts.cancel == {}                             # 7000 C/P dropped, but never unsubscribed
+    assert counts.req == {"ensure_options": 6}             # 4 opening + 2 for 7010 C/P
+
+
+def test_tasty_and_ibkr_caller_tags_share_the_operations_that_map_1_to_1():
+    """Criterion 1 (format): the overlapping callers are spelled identically."""
+    from spx_noon.ib import IB_CALLERS
+    shared = ("ensure_options", "spx", "historical", "chain", "open_orders", "accounts", "orders")
+    assert set(shared) <= set(IB_CALLERS)
+    assert set(shared) <= set(TASTY_CALLERS)
 
 
 def test_dry_and_modify_do_not_send(tmp_path):
@@ -377,6 +536,19 @@ def test_dry_and_modify_do_not_send(tmp_path):
     with pytest.raises(SafetyError, match="chase"):
         broker.modify_combo("1", 12.0)
     assert transport.placed == []
+
+
+def test_spx_hours_and_a_preview_are_both_counted(tmp_path):
+    """Requirement 2: the market-hours lookup and an order preview are both
+    counted, even though preview is a dry run that never reaches ``place_combo``
+    and never touches the order guard's rate limit."""
+    broker, _transport = _broker(tmp_path, mode="dry")
+    broker.spx_hours()
+    broker.preview_combo(ROOT_LEGS, "BUY", 1, 12.10, tif="DAY")
+    assert broker._reqs.other.get("spx") == 1
+    assert broker._reqs.other.get("orders") == 1
+    # A preview does not count as order-action churn: it never reaches ``req``.
+    assert broker._reqs.req.get("orders", 0) == 0
 
 
 SELECTED = "5WT90396"
@@ -425,6 +597,31 @@ def _seeded(tmp_path, numbers, monkeypatch):
     broker._account_objs = dict(accounts)
     broker.approve_ticket("N120000", 12.10)
     return broker, accounts
+
+
+def test_account_for_counts_the_fetch_it_triggers_on_first_use(tmp_path, monkeypatch):
+    """Requirement 2: ``_account_for`` can trigger its own account fetch the
+    first time an order call needs one -- not only the fetch ``managed_accounts``
+    already counts -- and that fetch must be counted too."""
+    cfg = Config(broker="tasty", mode="live", base_dir=str(tmp_path), max_orders_per_min=10)
+    cfg.ensure_dirs()
+    data_s, order_s = _pair()
+    broker = TastyBroker(cfg, data_session=data_s, order_session=order_s, clock=Clock())
+
+    class _Row:
+        account_number = SELECTED
+        is_closed = False
+
+    async def fake_get(session):
+        return [_Row()]
+
+    monkeypatch.setattr("tastytrade.account.Account.get", fake_get)
+    account = asyncio.run(broker._account_for(None))
+    assert account.account_number == SELECTED
+    assert broker._reqs.other == {"accounts": 1}
+    # A second lookup reuses the cached accounts: no second fetch is counted.
+    asyncio.run(broker._account_for(SELECTED))
+    assert broker._reqs.other == {"accounts": 1}
 
 
 def test_preview_uses_the_account_place_will_use_on_a_two_account_session(tmp_path, monkeypatch):

@@ -19,9 +19,10 @@ from zoneinfo import ZoneInfo
 
 from spx_noon.broker import SimBroker
 from spx_noon.config import Config
-from spx_noon.ib import IBBroker, OPTION_LINE_HOLD_S, _ReqMeter, select_option_lines
+from spx_noon.ib import IB_CALLERS, IBBroker, OPTION_LINE_HOLD_S, select_option_lines
 from spx_noon.logbook import Outputs
 from spx_noon.notify import Notifier
+from spx_noon.reqmeter import ReqMeter
 from spx_noon.runner import (
     _State,
     _ensure_position_quotes,
@@ -242,10 +243,10 @@ def _ib(tmp_path, *, lines=120, hold_s=OPTION_LINE_HOLD_S, spot=7000.0):
 
 
 def _windows(records):
-    """``(minutes, reqMktData, per minute)`` out of every summary line logged."""
+    """``(minutes, req, per minute)`` out of every summary line logged."""
     out = []
-    for message in [rec.message for rec in records if "market data over" in rec.message]:
-        found = re.search(r"over ([\d.]+) min: reqMktData (\d+) \(([\d.]+)/min\)", message)
+    for message in [rec.message for rec in records if "requests over" in rec.message]:
+        found = re.search(r"over ([\d.]+) min: total \d+ \([\d.]+/min\) req (\d+) \(([\d.]+)/min\)", message)
         assert found, message
         out.append((float(found.group(1)), int(found.group(2)), float(found.group(3))))
     return out
@@ -276,11 +277,12 @@ def test_the_old_double_call_pattern_stops_opening_new_request_ids(tmp_path, cap
     assert len(broker._opt_tickers) <= 120
     assert set(legs) <= set(broker._opt_tickers)
     assert opening == 120
-    # Two five-minute lines, and every one of them near zero, not hundreds.
+    # Ten one-minute lines, and every one of them near zero, not hundreds.
     windows = _windows(caplog.records)
-    assert [window for window, _reqs, _rate in windows] == [5.0, 5.0]
+    assert len(windows) >= 10
+    assert all(window <= 1.0 + 1e-9 for window, _reqs, _rate in windows)   # one minute each
     assert sum(reqs for _window, reqs, _rate in windows) <= 4
-    assert all(rate < 1.0 for _window, _reqs, rate in windows)
+    assert all(rate <= 2.0 for _window, _reqs, rate in windows)
 
 
 def test_the_position_path_cancels_the_band_once_and_never_re_requests_it(tmp_path):
@@ -387,23 +389,27 @@ def test_the_counter_splits_the_callers_and_logs_no_identifiers(tmp_path, caplog
     # 4 request ids, not one call.
     assert counts.other == {"qualify": 4, "chain": 1, "contract_details": 1, "open_orders": 1}
     line = counts.summary(market.now() + timedelta(minutes=5))
-    assert "reqMktData 4 (0.8/min)" in line and "cancelMktData 0 (0.0/min)" in line
-    assert "other reqIds 7" in line
+    assert "total 11 (2.2/min)" in line
+    assert "req 4 (0.8/min)" in line and "cancel 0 (0.0/min)" in line
+    assert "other 7 (1.4/min)" in line
     assert "ensure_options req=4" in line and "open_orders calls=1" in line
     assert "qualify calls=4" in line
-    assert "spx 0" in line
+    assert "spx 0" in line and "accounts 0" in line and "orders 0" in line
+    # Every counted call in this test landed in the same broker-time second.
+    assert "peak/s 11" in line
+    assert "option subs now=4 peak=4" in line
     for con_id in [ticker.contract.conId for ticker in broker._opt_tickers.values()] + [416904]:
         assert str(con_id) not in line
     assert "SPXNOON" not in line and "DU" not in line
-    # Five minutes of broker time is one line, and disconnect flushes the rest.
+    # One minute of broker time is one line, and disconnect flushes the rest.
     with caplog.at_level("INFO", logger="spx_noon.ib"):
-        market.tick(301)
+        market.tick(61)
         broker.ensure_options(EXPIRY, [7000.0, 7010.0])      # the next count flushes
         assert sum(broker._reqs.req.values()) == 0           # the window restarted
         broker.disconnect()
-    summaries = [rec.message for rec in caplog.records if "market data over" in rec.message]
+    summaries = [rec.message for rec in caplog.records if "requests over" in rec.message]
     assert len(summaries) == 2
-    assert "reqMktData 4" in summaries[0] and "reqMktData 0 (0.0/min)" in summaries[1]
+    assert "req 4" in summaries[0] and "req 0 (0.0/min)" in summaries[1]
     assert ib.disconnects == 1
 
 
@@ -418,19 +424,55 @@ def test_a_quiet_stretch_still_prints_its_own_near_zero_line(tmp_path, caplog):
             market.tick(5)
     assert (ib.req, ib.cancel) == (4, 0)           # the opening four, and nothing since
     windows = _windows(caplog.records)
-    assert [(window, reqs, rate) for window, reqs, rate in windows] == [(5.0, 0, 0.0)] * 2
+    # Ten one-minute windows, every one of them near zero.
+    assert [(window, reqs, rate) for window, reqs, rate in windows] == [(1.0, 0, 0.0)] * 10
+
+
+def test_a_synthetic_burst_shows_the_correct_peak_per_second(tmp_path):
+    """Criterion 2: a burst inside one second is the peak, not the per-minute average."""
+    broker, _ib_fake, market = _ib(tmp_path, lines=20)
+    broker.ensure_options(EXPIRY, [7000.0, 7005.0])     # two strikes: 4 qualifies + 4 reqs at T0
+    meter = broker._reqs
+    assert meter._peak_per_sec == 8                    # the opening burst
+    market.tick(1)                                      # a new second, a quiet one
+    broker.ensure_options(EXPIRY, [7000.0, 7005.0])     # nothing changed: no new count
+    assert meter._peak_per_sec == 8
+    market.tick(1)                                      # a bigger burst, still inside the window
+    broker.ensure_options(EXPIRY, [7100.0, 7105.0, 7110.0])   # three new strikes: 6 qualifies + 6 reqs
+    assert meter._peak_per_sec == 12                   # the peak now reflects the bigger second
+    line = meter.summary(market.now())
+    assert "peak/s 12" in line
+
+
+def test_a_burst_exactly_on_the_window_boundary_is_not_split_across_summaries(tmp_path, caplog):
+    """The window is flushed before the next call is counted, not after, so a
+    ten-request burst that lands exactly on a rollover reports one peak of 10,
+    not a peak of 1 in one summary and 9 in the next."""
+    broker, _ib_fake, market = _ib(tmp_path, lines=20)
+    market.tick(60)                      # the first call lands exactly on a rollover
+    with caplog.at_level("INFO", logger="spx_noon.ib"):
+        for _ in range(10):
+            broker._count("req", "spx")  # all ten land in the same broker-time instant
+        market.tick(60)
+        broker._count("req", "spx")      # the next window rolls over, flushing the burst
+    lines = [rec.message for rec in caplog.records if "requests over" in rec.message]
+    assert any("peak/s 10" in line for line in lines), lines
+    assert not any("peak/s 1;" in line for line in lines), lines
 
 
 def test_the_meter_rate_is_the_window_not_the_process():
-    meter = _ReqMeter(T0, every_s=300.0)
-    meter.count("req", "ensure_options", 120)
-    meter.count("cancel", "ensure_options", 2)
+    meter = ReqMeter(T0, IB_CALLERS, every_s=300.0)
+    meter.count("req", "ensure_options", 120, now=T0)
+    meter.count("cancel", "ensure_options", 2, now=T0)
     assert meter.due(T0 + timedelta(seconds=299)) is False
     assert meter.due(T0 + timedelta(seconds=300)) is True
     line = meter.summary(T0 + timedelta(minutes=2))
-    assert "reqMktData 120 (60.0/min)" in line and "cancelMktData 2 (1.0/min)" in line
+    assert "total 122 (61.0/min)" in line
+    assert "req 120 (60.0/min)" in line and "cancel 2 (1.0/min)" in line
+    assert "peak/s 122" in line                        # both counts landed on T0
     meter.flush(T0 + timedelta(minutes=2))
     assert meter.req == {} and meter.cancel == {} and meter.started == T0 + timedelta(minutes=2)
+    assert meter._peak_per_sec == 0                    # the per-second peak resets too
     # A flush with no window still prints, and divides by no zero.
     assert "over 0.0 min" in meter.summary(T0 + timedelta(minutes=2))
 

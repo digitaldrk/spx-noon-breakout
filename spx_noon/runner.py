@@ -132,9 +132,13 @@ def _connect(cfg, broker) -> None:
             raise
         except Exception as exc:  # noqa: BLE001
             last = exc
-            log.warning("connect failed (%s/%s): %s", n + 1, attempts, exc)
             if n + 1 < attempts:
+                log.warning(
+                    "throttle: connect retrying, reason=connect_failed delay=30s (%s/%s): %s",
+                    n + 1, attempts, exc)
                 broker.sleep(30)
+            else:
+                log.warning("connect failed (%s/%s): %s", n + 1, attempts, exc)
     raise SafetyError(f"could not connect: {last}")
 
 
