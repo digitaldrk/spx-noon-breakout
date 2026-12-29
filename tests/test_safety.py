@@ -94,7 +94,9 @@ def test_the_session_takes_the_broker_from_the_config_file(tmp_path, monkeypatch
     seen = {}
 
     def _run_session(cfg, broker):
-        seen["session"] = (cfg.broker, type(broker).__name__)
+        # ``broker`` is the shared request gateway from spx_noon.gateway, wrapping
+        # whichever adapter the config file named.
+        seen["session"] = (cfg.broker, type(broker._inner).__name__)
         return 0
 
     monkeypatch.setattr(runner, "run_session", _run_session)
