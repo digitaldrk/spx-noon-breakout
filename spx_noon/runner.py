@@ -160,12 +160,19 @@ def _next_decision(close_at: datetime, grace: timedelta) -> datetime:
     return close_at + grace
 
 
-def _subscribe(cfg, broker, spot: float, expiry: str) -> None:
+def _subscribe(cfg, broker, spot: float, expiry: str) -> bool:
+    """Ask for the band; return whether the broker is still paced-filling it.
+
+    ``True`` means ``ensure_options`` has not yet asked about or requested
+    every line the band wants, so ``broker.option_quotes()`` right after this
+    call is not the full picture a decision needs — see issue #57.
+    """
     strikes = broker.chain_strikes(expiry) or []
     band = [strike for strike in strikes if abs(float(strike) - spot) <= cfg.chain_band_pts]
     band = sorted(band, key=lambda strike: abs(float(strike) - spot))[: cfg.max_option_lines]
     if band:
         broker.ensure_options(expiry, band)
+    return broker.quotes_pending()
 
 
 def _prices_for(quotes, pos) -> dict | None:
@@ -748,16 +755,21 @@ def _maybe_enter(cfg, broker, notifier, out, state: _State, account: str, closes
             return
         expiry = close_at.strftime("%Y%m%d")
         try:
-            _subscribe(cfg, broker, float(spot), expiry)
+            pending = _subscribe(cfg, broker, float(spot), expiry)
             quotes = broker.option_quotes()
         except Exception as exc:  # noqa: BLE001
             log.warning("chain unavailable: %s", exc)
             return
         plan, reason = build_order_plan(breakout, quotes, float(spot))
         stale = plan is not None and _plan_quotes_stale(quotes, plan, broker.now())
-        if plan is None or stale:
+        if plan is None or stale or pending:
+            # ``pending``: the band is still paced-filling, so ``quotes`` is not
+            # the full picture yet — a plan found from it may not be the plan
+            # the full band would pick. Wait for it like any other missing
+            # quote, not commit to it (#57, Acceptance Criterion 1).
             if _still_in_grace(close_at, broker.now(), grace):
-                log.info("waiting on quotes for %s (%s)", close_at.strftime("%H:%M"), reason or "stale")
+                why = reason or ("stale" if stale else "filling the quote band")
+                log.info("waiting on quotes for %s (%s)", close_at.strftime("%H:%M"), why)
                 return
             state.consumed.add(close_at)
             log.info("giving up on %s: %s", close_at.strftime("%H:%M"), reason or "stale")

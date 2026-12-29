@@ -1,4 +1,5 @@
 """Tastytrade broker: config defaults, credential split, and order locks."""
+import asyncio
 import json
 import sys
 from datetime import datetime, timezone
@@ -21,6 +22,7 @@ from spx_noon.tasty import (
     CERT_HOST,
     PROD_HOST,
     TastyBroker,
+    _pace_symbols,
     _pad_occ,
     build_vertical_order,
     candles_to_bars,
@@ -571,6 +573,124 @@ def _data_broker(tmp_path):
     cfg = Config(broker="tasty", mode="dry", base_dir=str(tmp_path))
     data_s, order_s = _pair()
     return TastyBroker(cfg, data_session=data_s, order_session=order_s, clock=Clock())
+
+
+# --------------------------------------------------------------------------
+# Issue #57: pacing the tastytrade subscribe burst
+# --------------------------------------------------------------------------
+
+def _opt_book(strikes):
+    book = {}
+    for i, strike in enumerate(strikes):
+        for right in ("C", "P"):
+            book[(strike, right)] = {"occ": f"OCC{i}{right}", "streamer": f".SYM{i}{right}"}
+    return book
+
+
+def test_pace_symbols_caps_the_batch_nearest_spot_first():
+    book = _opt_book([6990.0, 6995.0, 7000.0, 7005.0, 7010.0])
+    want = set(book)
+    symbols, remaining = _pace_symbols(want, book, set(), batch_size=4, spot=7000.0)
+    assert len(symbols) == 4 and remaining == len(want) - 4
+    assert symbols[0] == book[(7000.0, "C")]["streamer"]
+    assert symbols[1] == book[(7000.0, "P")]["streamer"]
+
+
+def test_pace_symbols_skips_what_is_already_subscribed():
+    book = _opt_book([7000.0])
+    want = set(book)
+    already = {book[(7000.0, "C")]["streamer"]}
+    symbols, remaining = _pace_symbols(want, book, already, batch_size=10, spot=7000.0)
+    assert symbols == [book[(7000.0, "P")]["streamer"]]
+    assert remaining == 0
+
+
+def test_pace_symbols_sorts_by_strike_without_a_spot():
+    book = _opt_book([7005.0, 6995.0])
+    want = set(book)
+    symbols, remaining = _pace_symbols(want, book, set(), batch_size=1, spot=None)
+    assert symbols == [book[(6995.0, "C")]["streamer"]]
+    assert remaining == 3
+
+
+def test_pace_symbols_skips_a_key_missing_from_the_chain_book():
+    want = {(7000.0, "C"), (7005.0, "C")}
+    book = {(7000.0, "C"): {"occ": "OCC", "streamer": ".SYM"}}  # 7005 not qualified yet
+    symbols, remaining = _pace_symbols(want, book, set(), batch_size=10, spot=7000.0)
+    assert symbols == [".SYM"] and remaining == 0
+
+
+class _DXSub:
+    """Records every ``(event class name, symbols)`` handed to ``subscribe``."""
+
+    def __init__(self):
+        self.calls: list = []
+
+    async def subscribe(self, cls, symbols):
+        self.calls.append((getattr(cls, "__name__", str(cls)), list(symbols)))
+
+    def get_event_nowait(self, cls):
+        return None
+
+
+class _DXCtx:
+    def __init__(self, streamer):
+        self._streamer = streamer
+
+    async def __aenter__(self):
+        return self._streamer
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+def test_feed_paces_new_symbols_across_iterations_not_one_subscribe_call(tmp_path, monkeypatch):
+    """Platform parity: a wide reopen does not flush the whole ``_want`` delta
+    into one tastytrade ``subscribe`` call either, the same as IBKR's capped
+    ``qualifyContracts``/``reqMktData``."""
+    broker = _data_broker(tmp_path)
+    broker.cfg.option_batch_size = 2
+    book = _opt_book([6990.0, 6995.0, 7000.0, 7005.0, 7010.0])
+    broker._book = book
+    broker._want = set(book)
+
+    dx = _DXSub()
+    monkeypatch.setattr("tastytrade.DXLinkStreamer", lambda session: _DXCtx(dx))
+
+    async def _run():
+        real_subscribe = dx.subscribe
+        seen = {"quote_calls": 0}
+
+        async def counting_subscribe(cls, symbols):
+            await real_subscribe(cls, symbols)
+            if getattr(cls, "__name__", "") == "Quote":
+                seen["quote_calls"] += 1
+                if seen["quote_calls"] >= 4:    # INDEX/VIX, then 3 paced batches
+                    broker._stop = True
+
+        dx.subscribe = counting_subscribe
+        await broker._feed()
+
+    asyncio.run(_run())
+
+    quote_batches = [symbols for label, symbols in dx.calls if label == "Quote"]
+    assert quote_batches[0] == ["SPX", "VIX"]
+    option_batches = quote_batches[1:]
+    assert option_batches and all(len(batch) <= 2 for batch in option_batches)
+    assert sum(len(batch) for batch in option_batches) == 6       # 2+2+2, not all 10
+    assert len(set().union(*option_batches)) == 6                 # no symbol sent twice
+
+
+def test_quotes_pending_reflects_what_the_feed_has_not_sent_yet(tmp_path):
+    """The runner gates a decision on this: Criterion 1 needs to know when
+    the band is still paced-filling, same as the IBKR side's own signal."""
+    broker = _data_broker(tmp_path)
+    broker._book = _opt_book([7000.0, 7005.0])
+    assert broker.quotes_pending() is False        # nothing wanted yet
+    broker._want = set(broker._book)
+    assert broker.quotes_pending() is True
+    broker._subscribed = {meta["streamer"] for meta in broker._book.values()}
+    assert broker.quotes_pending() is False
 
 
 def _drained(tmp_path, quotes=(), greeks=(), seed=None):
