@@ -1,7 +1,7 @@
 """Tastytrade broker: config defaults, credential split, and order locks."""
 import json
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -479,6 +479,53 @@ def test_the_runner_names_the_account_at_preview_not_only_at_place(tmp_path):
     assert buys[0]["account"] == SELECTED
 
 
+def test_the_entry_deadline_is_rechecked_after_revalidates_data_calls(tmp_path):
+    """``_revalidate`` makes its own data calls on the way to placing a live
+    entry, and those calls can now sit behind the request gateway's token
+    wait or a backoff retry. If that eats enough wall-clock time to cross
+    the decision window, the entry must be skipped as stale rather than
+    placed anyway — the deadline check right before ``preview_combo`` is not
+    enough once calls after it can block for a while too."""
+    import csv
+    from zoneinfo import ZoneInfo
+
+    from spx_noon.broker import SimBroker
+    from spx_noon.logbook import Outputs
+    from spx_noon.notify import Notifier
+    from spx_noon.runner import _State, _maybe_enter
+
+    et = ZoneInfo("America/New_York")
+    cfg = Config(broker="tasty", mode="live", base_dir=str(tmp_path),
+                 decision_grace_s=90, loop_interval_s=60)
+    cfg.ensure_dirs()
+    noon = datetime(2026, 10, 28, 12, 0, tzinfo=et)
+
+    class _SlowRevalidateBroker(SimBroker):
+        """Its second ``option_quotes()`` call — the one inside
+        ``_revalidate`` — stands in for a gateway wait that ran out the
+        clock, exactly as a real token-bucket wait or backoff retry would."""
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._option_quotes_calls = 0
+
+        def option_quotes(self):
+            self._option_quotes_calls += 1
+            if self._option_quotes_calls == 2:
+                self.t = self.t + timedelta(minutes=5)
+            return super().option_quotes()
+
+    broker = _SlowRevalidateBroker(noon, levels()[0] + today_call_bars(), _quotes("target"), spot=7000)
+    out = Outputs(cfg.state_dir)
+    _maybe_enter(cfg, broker, Notifier(tmp_path / "logs"), out, _State(), SELECTED, [noon])
+
+    assert broker.placed == []
+    path = tmp_path / "state" / "trades.csv"
+    with path.open() as fh:
+        rows = list(csv.DictReader(fh))
+    assert rows and rows[-1]["exit_reason"] == "skip_stale"
+
+
 def test_a_one_account_session_previews_with_the_account_omitted_or_blank(tmp_path, monkeypatch):
     broker, accounts = _seeded(tmp_path, (SELECTED,), monkeypatch)
     only = accounts[SELECTED]
@@ -640,6 +687,32 @@ def test_error_text_redacts_secrets(tmp_path):
     assert "sb-refresh-value" not in text
     assert "abcdefghij" not in text
     assert "[redacted]" in text
+
+
+def test_call_preserves_a_structured_status_code_on_the_wrapped_safety_error(tmp_path):
+    """``_call`` wraps every SDK failure in ``SafetyError``, but the request
+    gateway's retry classifier needs the original status code to tell a
+    transient 503 from a fatal error — it must survive the wrap."""
+    broker, _transport = _broker(tmp_path, mode="dry")
+
+    class _ThrottledError(Exception):
+        def __init__(self, status_code):
+            self.status_code = status_code
+            super().__init__(f"HTTP {status_code}: slow down")
+
+    class _FailingLoop:
+        def call(self, coro, timeout=60):
+            coro.close()
+            raise _ThrottledError(503)
+
+    broker._loop = _FailingLoop()
+
+    async def _noop():
+        pass
+
+    with pytest.raises(SafetyError) as caught:
+        broker._call(_noop())
+    assert caught.value.status_code == 503
 
 
 def test_secret_filenames_are_gitignored():

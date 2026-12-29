@@ -205,6 +205,31 @@ class Config:
     #: tests use so they never have to sleep.
     option_line_hold_s: float = 60.0
 
+    #: The shared data-request gateway (:mod:`spx_noon.gateway`): about this
+    #: many requests per second before a data call waits for a token. Orders
+    #: are not subject to this — ``OrderGuard`` is their own, separate rate
+    #: control, so an order is never queued behind a backlog of quote requests.
+    gateway_rate_per_s: float = 10.0
+
+    #: Tokens the gateway's bucket may hold before it starts throttling, i.e.
+    #: how large a burst it lets through before enforcing ``gateway_rate_per_s``.
+    #: Defaults to the rate itself (one second of burst).
+    gateway_burst: float = 10.0
+
+    #: A data call is retried at most this many times after a server error or
+    #: an explicit throttle, then the gateway raises instead of retrying forever.
+    gateway_max_retries: int = 5
+
+    #: The first retry's backoff, in seconds, before exponential growth.
+    gateway_base_delay_s: float = 0.5
+
+    #: The backoff never waits longer than this between retries.
+    gateway_max_delay_s: float = 20.0
+
+    #: Extra random delay added on top of each backoff, as a fraction of it, so
+    #: callers backing off at the same time don't retry in lockstep.
+    gateway_jitter: float = 0.5
+
     def t(self, name: str) -> time:
         value = getattr(self, name)
         return value if isinstance(value, time) else _t(value)
@@ -334,6 +359,18 @@ class Config:
             raise ValueError("chain_band_pts must be positive")
         if self.option_line_hold_s < 0:
             raise ValueError("option_line_hold_s cannot be negative")
+        if self.gateway_rate_per_s <= 0:
+            raise ValueError("gateway_rate_per_s must be positive")
+        if self.gateway_burst <= 0:
+            raise ValueError("gateway_burst must be positive")
+        if self.gateway_max_retries < 0:
+            raise ValueError("gateway_max_retries cannot be negative")
+        if self.gateway_base_delay_s < 0:
+            raise ValueError("gateway_base_delay_s cannot be negative")
+        if self.gateway_max_delay_s < 0:
+            raise ValueError("gateway_max_delay_s cannot be negative")
+        if self.gateway_jitter < 0:
+            raise ValueError("gateway_jitter cannot be negative")
 
     def to_dict(self) -> dict:
         return asdict(self)

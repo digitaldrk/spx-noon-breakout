@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from . import gateway
 from .calendar import trading_day_status
 from .config import (
     SafetyError,
@@ -803,6 +804,14 @@ def _maybe_enter(cfg, broker, notifier, out, state: _State, account: str, closes
                 notifier.alert("Noon skipped", f"{ticket} quotes moved or went stale")
                 continue
             plan = fresh
+            # ``_revalidate`` just made its own data calls, which may have sat
+            # behind the request gateway's token wait or a retry backoff. The
+            # window can have closed while we were sitting there, so recheck
+            # it before the ticket is approved and an order goes out.
+            if broker.now() > close_at + grace:
+                out.append_trade(_row_from_plan(plan, cfg.mode, "skip_stale"))
+                notifier.alert("Noon skipped", f"{ticket} decision window closed")
+                continue
             broker.approve_ticket(ticket, plan.limit)
         ref = f"SPXNOON-{close_at:%Y%m%d}-{state.seq}"
         state.seq += 1
@@ -1047,10 +1056,10 @@ def main(argv=None) -> int:
     _setup_logging(cfg)
     if cfg.broker == "ibkr":
         from .ib import IBBroker
-        broker = IBBroker(cfg)
+        broker = gateway.build(IBBroker(cfg), cfg)
     elif cfg.broker == "tasty":
         from .tasty import TastyBroker
-        broker = TastyBroker(cfg)
+        broker = gateway.build(TastyBroker(cfg), cfg)
     else:
         print(f"refusing to start: no live broker for {cfg.broker}")
         return 2

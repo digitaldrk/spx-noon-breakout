@@ -483,7 +483,15 @@ class TastyBroker(Broker):
             raise
         except Exception as exc:
             log.warning("tastytrade call failed (%s)", exc.__class__.__name__)
-            raise SafetyError(self._redacted(exc)) from None
+            wrapped = SafetyError(self._redacted(exc))
+            # Carry the SDK exception's structured status code (if any) onto
+            # the wrapped error, so the gateway's retryability check can
+            # classify a 429/5xx by status rather than by matching text that
+            # ``_redacted`` may have already scrubbed.
+            status = getattr(exc, "status_code", None) or getattr(exc, "status", None)
+            if status is not None:
+                wrapped.status_code = status
+            raise wrapped from None
 
     def now(self):
         return datetime.now(ET)
